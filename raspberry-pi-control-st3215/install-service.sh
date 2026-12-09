@@ -165,6 +165,29 @@ if [ -L /dev/serial0 ]; then
 fi
 echo ""
 
+echo "Step 3d: State folder and control password"
+# Runtime state the server writes (e.g. trainee-zero-trims.json) lives outside
+# the repo, owned by the service user so it can save there
+STATE_DIR="/var/lib/robot-arm-st3215"
+mkdir -p "$STATE_DIR"
+chown "$SERVICE_USER:$SERVICE_USER" "$STATE_DIR"
+chmod 755 "$STATE_DIR"
+echo "  State folder: $STATE_DIR"
+# The control password is kept on the Pi only (never in the repo)
+PASSWORD_FILE="/etc/robot-arm-st3215/control-password"
+if [ -f "$PASSWORD_FILE" ]; then
+    echo "  Control password already set ($PASSWORD_FILE). To change it:"
+    echo "    sudo bash $INSTALL_DIR/set-control-password.sh $SERVICE_USER"
+elif [ -t 0 ]; then
+    echo "  No control password is set yet - choose one now."
+    echo "  (It locks arm control and allows servo EEPROM writes in the Calibration tab.)"
+    bash "$INSTALL_DIR/set-control-password.sh" "$SERVICE_USER"
+else
+    echo "  *** No control password is set. Lock control and servo EEPROM writes stay disabled until you run:"
+    echo "  ***   sudo bash $INSTALL_DIR/set-control-password.sh $SERVICE_USER"
+fi
+echo ""
+
 echo "Step 4: Install systemd service"
 TEMP_SERVICE="/tmp/$SERVICE_NAME"
 sed -e "s|INSTALL_DIR|$INSTALL_DIR|g" \
