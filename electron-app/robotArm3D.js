@@ -175,9 +175,9 @@ class RobotArm3D {
         tableMesh.position.y = -5;
         this.scene.add(tableMesh);
 
-        // Add axes helper
-        const axesHelper = new THREE.AxesHelper(100);
-        this.scene.add(axesHelper);
+        // World axes in the ROBOT (URDF) frame, labelled. A plain AxesHelper
+        // drew Three.js's own axes, so its red "X" was really the robot's Y.
+        this.createWorldAxes();
 
         // Groups for overlays
         this.deadZoneGroup = new THREE.Group();
@@ -407,6 +407,66 @@ class RobotArm3D {
         const joint = new THREE.Mesh(jointGeometry, jointMaterial);
         joint.position.y = 120;
         this.robotArm.add(joint);
+    }
+
+    /**
+     * Draws the robot's world X / Y / Z axes from the base origin, with text
+     * labels at the tips, mapped through urdfDirToThree() so they match the
+     * coordinates shown in the app (X red, Y green, Z blue).
+     */
+    createWorldAxes() {
+        const group = new THREE.Group();
+        const LEN = 250;       // mm - reaches the edge of the grid
+        const LIFT = 1;        // mm - sit just above the table top (avoids z-fighting)
+        const origin = new THREE.Vector3(0, LIFT, 0);
+        const axes = [
+            { label: 'X', dir: { x: 1, y: 0, z: 0 }, colour: 0xe74c3c, css: '#e74c3c' },
+            { label: 'Y', dir: { x: 0, y: 1, z: 0 }, colour: 0x2ecc71, css: '#2ecc71' },
+            { label: 'Z', dir: { x: 0, y: 0, z: 1 }, colour: 0x3498db, css: '#3498db' }
+        ];
+        for (const a of axes) {
+            const dir = this.urdfDirToThree(a.dir).normalize();
+            const len = a.label === 'Z' ? 120 : LEN;
+            group.add(new THREE.ArrowHelper(dir, origin, len, a.colour, 16, 8));
+
+            // Faint line along the negative half so the axis reads as a line through the base
+            const neg = origin.clone().addScaledVector(dir, -len);
+            const negGeom = new THREE.BufferGeometry().setFromPoints([origin, neg]);
+            group.add(new THREE.Line(negGeom, new THREE.LineBasicMaterial({ color: a.colour, transparent: true, opacity: 0.3 })));
+
+            const sprite = this.createTextSprite(a.label, a.css);
+            sprite.position.copy(origin).addScaledVector(dir, len + 22);
+            group.add(sprite);
+        }
+        this.worldAxesGroup = group;
+        this.scene.add(group);
+    }
+
+    /**
+     * A camera-facing text label (canvas texture on a sprite), ~32 mm tall.
+     * @param {string} text
+     * @param {string} colour CSS colour
+     * @returns {THREE.Sprite}
+     */
+    createTextSprite(text, colour) {
+        const canvas = document.createElement('canvas');
+        canvas.width = 128;
+        canvas.height = 128;
+        const ctx = canvas.getContext('2d');
+        ctx.font = 'bold 96px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.lineWidth = 10;
+        ctx.strokeStyle = 'rgba(0, 0, 0, 0.8)';
+        ctx.strokeText(text, 64, 68);
+        ctx.fillStyle = colour;
+        ctx.fillText(text, 64, 68);
+        const texture = new THREE.CanvasTexture(canvas);
+        const material = new THREE.SpriteMaterial({ map: texture, depthTest: false, transparent: true });
+        const sprite = new THREE.Sprite(material);
+        sprite.scale.set(32, 32, 1);
+        sprite.renderOrder = 10;
+        return sprite;
     }
 
     /**
