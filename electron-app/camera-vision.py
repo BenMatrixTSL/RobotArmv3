@@ -42,19 +42,25 @@ Environment:
                                                  0 disables the fallback)
   ROBOT_ARM_ARUCO_FAR_BAND       default 0.6   (fraction of the frame, from the
                                                  top, the fallback searches)
-  ROBOT_ARM_BLOCK_SIZE_MM        default 30    (cube side length; a candidate's
-                                                 ground footprint must be within
-                                                 ROBOT_ARM_BLOCK_SIZE_TOLERANCE
-                                                 (default 0.45) of it)
+  ROBOT_ARM_BLOCK_SIZES_MM       default 30,16 (cube side lengths in use; a
+                                                 candidate's ground footprint must
+                                                 be within ROBOT_ARM_BLOCK_SIZE_TOLERANCE
+                                                 (default 0.45) of the nearest one.
+                                                 ROBOT_ARM_BLOCK_SIZE_MM still works)
+  ROBOT_ARM_MIN_BLOCK_AREA       default 100   (smallest colour blob, px² on the
+                                                 640x480 detection frame)
   ROBOT_ARM_CAMERA_CALIBRATION   default /etc/robot-arm-st3215/camera-calibration.json
                                                  (lens model from calibrate-camera.py;
                                                  frames are undistorted when it exists)
   ROBOT_ARM_LENS_K1 / _K2        default 0     (manual radial distortion fallback
                                                  when there is no calibration file;
                                                  negative k1 = barrel/fish-eye)
+  ROBOT_ARM_LENS_OUTPUT_SCALE    default 0.8   (zoom-out of the manually corrected
+                                                 image so its edges stay in frame)
 
-Block positions (world_x_mm/world_y_mm) are the centre of the cube's base on
-the mat, and rotation_deg is its turn about the vertical in the mat's frame
+Block positions (world_x_mm/world_y_mm) are the centre of the cube's base in
+the ROBOT ARM's frame (marker positions by ID: ROBOT_ARM_MARKER_POSITIONS,
+see MARKER_WORLD_POSITIONS), and rotation_deg is its turn about the vertical in that frame
 (-45..45°), both measured from the silhouette's ground-contact edges so they
 stay right when the camera looks across the mat rather than down on it.
   ROBOT_ARM_CAMERA_EXPOSURE      unset by default (auto-exposure). Set to a
@@ -102,34 +108,96 @@ DETECTION_FPS = max(1, int(os.environ.get("ROBOT_ARM_DETECTION_FPS", "5")))
 # keeping CPU manageable regardless of capture resolution.
 # Set ROBOT_ARM_COLOR_DETECTION=0 to disable entirely if not needed.
 COLOR_DETECTION_ENABLED = os.environ.get("ROBOT_ARM_COLOR_DETECTION", "1").strip() not in ("0", "false", "no")
-# X and Y spacing between the corner ArUco markers, in mm.
-# Used to compute world (mm) positions of detected colour blocks.
-MARKER_SPACING_X_MM = float(os.environ.get("ROBOT_ARM_MARKER_SPACING_X_MM", "240"))
-MARKER_SPACING_Y_MM = float(os.environ.get("ROBOT_ARM_MARKER_SPACING_Y_MM", "230"))
+# Position of each ArUco marker's centre in the ROBOT ARM's own frame, mm,
+# by marker ID. Block positions come out in this frame, so the app can hand
+# them straight to the arm's inverse kinematics (app.js
+# saveDetectedBlockToPositionSlot). Markers are matched by ID, not by where
+# they appear in the image, so the camera can be mounted at any angle.
+# Env override: "id:x,y;id:x,y;..." - any number of markers (3 minimum
+# visible; with 4 or more the transform is a least-squares fit over all of
+# them, so extra markers along the mat edges add accuracy and redundancy).
+# Default layout: IDs 1/3 are the mat edge nearest the arm (Y = 100 mm), IDs
+# 0/2 the far edge (Y = 336 mm), so arm +Y runs away from the arm base out
+# across the mat and +X runs across in front of it (ID 0/1 side positive).
+# Right-handed with Z up, so rotation_deg is positive anticlockwise seen
+# from above.
+def _parse_marker_positions():
+    raw = os.environ.get("ROBOT_ARM_MARKER_POSITIONS", "").strip() or "0:114,336;1:114,100;2:-114,336;3:-114,100"
+    positions = {}
+    for item in raw.split(";"):
+        try:
+            marker_id, xy = item.split(":")
+            x, y = xy.split(",")
+            positions[int(marker_id)] = (float(x), float(y))
+        except ValueError:
+            continue
+    return positions
+
+
+MARKER_WORLD_POSITIONS = _parse_marker_positions()
+
+# Fixed correction (mm) added to every reported block position, for a small
+# constant mismatch between the camera's marker frame and where the arm
+# actually goes. Applied only to the positions sent out - the mat filter and
+# overlay still use the true marker frame. "x,y", e.g. "0,5" adds 5 mm to Y.
+def _parse_block_offset():
+    raw = os.environ.get("ROBOT_ARM_BLOCK_OFFSET_MM", "").strip() or "0,5"
+    try:
+        x, y = (float(v) for v in raw.split(","))
+        return x, y
+    except ValueError:
+        return 0.0, 0.0
+
+
+BLOCK_OFFSET_X_MM, BLOCK_OFFSET_Y_MM = _parse_block_offset()
+WORKSPACE_MIN_X = min(p[0] for p in MARKER_WORLD_POSITIONS.values())
+WORKSPACE_MAX_X = max(p[0] for p in MARKER_WORLD_POSITIONS.values())
+WORKSPACE_MIN_Y = min(p[1] for p in MARKER_WORLD_POSITIONS.values())
+WORKSPACE_MAX_Y = max(p[1] for p in MARKER_WORLD_POSITIONS.values())
 # Colour blocks are only reported when their world position falls within the
-# marker-defined mat (0..MARKER_SPACING_X_MM, 0..MARKER_SPACING_Y_MM), plus
-# this margin. The mat extends well past the markers, so the margin is
-# generous - rejecting the arm itself and background colour patches is now
-# mainly the job of the cube-size footprint test (BLOCK_SIZE_MM below), not
-# this bound. Requires at least 3 markers visible (a homography) - with
-# fewer, no world position can be computed and every colour blob is
-# discarded rather than reported unfiltered.
-BLOCK_WORKSPACE_MARGIN_MM = float(os.environ.get("ROBOT_ARM_BLOCK_WORKSPACE_MARGIN_MM", "60"))
+# rectangle spanned by the marker positions, plus this margin. Rejecting the
+# arm itself and background colour patches is mainly the job of the
+# cube-size footprint test (BLOCK_SIZES_MM below), but since 16 mm cubes are
+# accepted too, small coloured stickers on the equipment beyond the far
+# markers (about 50 mm past them) pass that test, so the margin was cut from
+# 60 mm to 30 mm to keep them out. Requires at least 3 markers visible (a
+# homography) - with fewer, no world position can be computed and every
+# colour blob is discarded rather than reported unfiltered.
+BLOCK_WORKSPACE_MARGIN_MM = float(os.environ.get("ROBOT_ARM_BLOCK_WORKSPACE_MARGIN_MM", "30"))
 JPEG_QUALITY = 80
-MIN_BLOCK_AREA = 300
+# Lower area bound (px² on the 640x480 detection frame). Low enough for a
+# 16 mm cube at the far side of the mat (about a quarter of the area of a
+# 30 mm one); noise blobs this small are still rejected by the footprint
+# size test below.
+MIN_BLOCK_AREA = float(os.environ.get("ROBOT_ARM_MIN_BLOCK_AREA", "100"))
 # Upper area bound (px² on the 640x480 detection frame). Only a coarse
 # sanity limit now: with the camera looking across the mat a near cube is
 # several times bigger in the image than a far one, so the real size test is
 # done in world mm from the cube's ground-contact edges (see
 # measure_block_footprint()). Keep this well above any real cube.
 MAX_BLOCK_AREA = float(os.environ.get("ROBOT_ARM_MAX_BLOCK_AREA", "40000"))
-# Side length of the cubes on the mat, mm. The purple cube's ground-contact
-# edge measured 29-30 mm with the camera in its current position (its
-# rounded corners make the visible edge a little shorter than the cube).
-# A candidate whose footprint is outside BLOCK_SIZE_TOLERANCE of this (as a
-# fraction) is rejected - arm parts, cables and background patches rarely
-# have a cube-sized footprint on the ground plane.
-BLOCK_SIZE_MM = float(os.environ.get("ROBOT_ARM_BLOCK_SIZE_MM", "30"))
+# Side lengths of the cubes in use, mm (comma-separated in the env var).
+# Two sets are in use: the original 30 mm cubes (the purple one's ground-
+# contact edge measured 29-30 mm - rounded corners make the visible edge a
+# little shorter than the cube) and newer 16 mm ones. Each candidate is
+# matched to the nearest size and rejected if its footprint is outside
+# BLOCK_SIZE_TOLERANCE (a fraction) of that size - arm parts, cables and
+# background patches rarely have a cube-sized footprint on the ground plane.
+# The older single-size ROBOT_ARM_BLOCK_SIZE_MM is still honoured if set.
+def _parse_block_sizes():
+    raw = os.environ.get("ROBOT_ARM_BLOCK_SIZES_MM") or os.environ.get("ROBOT_ARM_BLOCK_SIZE_MM") or "30,16"
+    sizes = []
+    for part in raw.split(","):
+        try:
+            value = float(part.strip())
+        except ValueError:
+            continue
+        if value > 0:
+            sizes.append(value)
+    return sorted(sizes) or [30.0, 16.0]
+
+
+BLOCK_SIZES_MM = _parse_block_sizes()
 BLOCK_SIZE_TOLERANCE = float(os.environ.get("ROBOT_ARM_BLOCK_SIZE_TOLERANCE", "0.45"))
 # Silhouette aspect limit (long/short side of the image-space rotated rect).
 # Looser than it was for the overhead view: seen from the side a cube shows
@@ -150,6 +218,12 @@ CAMERA_CALIBRATION_FILE = os.environ.get(
 ).strip()
 LENS_K1 = float(os.environ.get("ROBOT_ARM_LENS_K1", "0") or 0)
 LENS_K2 = float(os.environ.get("ROBOT_ARM_LENS_K2", "0") or 0)
+# Zoom of the manual-fallback corrected image (1 = same focal length as the
+# input). Straightening barrel distortion pushes the edges of the picture
+# outwards, so at 1 the near corner markers (ids 2 and 3, close to the
+# bottom of the frame) fell off the edge and only 2 markers were left; 0.8
+# keeps the whole mat in view. Only used with ROBOT_ARM_LENS_K1/K2.
+LENS_OUTPUT_SCALE = float(os.environ.get("ROBOT_ARM_LENS_OUTPUT_SCALE", "0.8") or 0.8)
 # A marker/block must be detected (or absent) this many consecutive frames
 # before it is added to (or removed from) the output - smooths out one-off
 # missed detections instead of letting overlays flicker on and off.
@@ -185,6 +259,17 @@ ARUCO_FAR_BAND = min(1.0, max(0.1, float(os.environ.get("ROBOT_ARM_ARUCO_FAR_BAN
 # Max centroid distance (normalised 0-1 image coords) for matching a colour
 # block detection to an existing track between frames.
 BLOCK_MATCH_MAX_DIST = float(os.environ.get("ROBOT_ARM_BLOCK_MATCH_MAX_DIST", "0.08"))
+# Reported block position/rotation is the median of this many recent frames
+# (about 1.5 s at 5 fps). The ground-contact edge of a cube is its shadowed
+# front face, whose pixels flicker in and out of the colour mask, so the
+# single-frame position wanders by several mm (up to ~15 mm on the blue
+# cubes in testing); the markers themselves are steady to a fraction of a
+# pixel. 1 disables smoothing.
+BLOCK_SMOOTH_FRAMES = max(1, int(os.environ.get("ROBOT_ARM_BLOCK_SMOOTH_FRAMES", "8")))
+# A reading this far (mm) from the current smoothed position means the block
+# was moved, not noise: the history is dropped so the new position is
+# reported at once rather than dragged over BLOCK_SMOOTH_FRAMES frames.
+BLOCK_MOVE_RESET_MM = float(os.environ.get("ROBOT_ARM_BLOCK_MOVE_RESET_MM", "20"))
 # Manual exposure, in the V4L2 driver's own units (often 100us steps - try
 # small integers like 100-300 first). Unset by default (camera stays on
 # auto-exposure). Auto-exposure can let glare off a glossy mat surface
@@ -228,10 +313,20 @@ ARUCO_DICTIONARIES = [
 # Saturation/value lower bounds are deliberately a bit loose - the frame's V
 # channel is brightness-normalised (see normalize_brightness()) before
 # thresholding, so shadowed blocks no longer need as strict a cutoff.
+#
+# Red, pink and purple share the magenta end of the hue wheel, so their
+# ranges are kept from overlapping (otherwise one cube is reported twice, as
+# two colours). Pink is told apart from red by saturation - pastel - and
+# from purple by hue. Measured with the camera at exposure 20: pink cube
+# top faces H ~167 S ~90-100 V ~255, side faces H ~173 S ~130 V ~195.
 COLOR_RANGES = {
     "red": [
         ((0, 100, 80), (10, 255, 255)),
-        ((170, 100, 80), (180, 255, 255)),
+        # Upper red band starts above pink's saturation ceiling.
+        ((170, 151, 80), (180, 255, 255)),
+    ],
+    "pink": [
+        ((155, 40, 140), (179, 150, 255)),
     ],
     # Saturation/value floor higher than the other colours: the dark mat
     # background has a natural olive/green tint (hue ~48, S ~65 in testing)
@@ -242,14 +337,21 @@ COLOR_RANGES = {
     "green": [
         ((40, 110, 70), (85, 255, 255)),
     ],
+    # Saturation/value floor raised from 65/50: a blue cube's shadow on the
+    # mat is itself bluish (H ~102, S 85-158, V 63-117 at exposure 20) and
+    # flickered in and out of the mask, dragging the ground-contact edge -
+    # which sets the reported position - down into the shadow by up to
+    # 15 px from frame to frame. Cube pixels stay above S ~190, V ~145 right
+    # down to the base, so this cuts the shadow without eating the cube.
     "blue": [
-        ((95, 65, 50), (125, 255, 255)),
+        ((95, 120, 130), (125, 255, 255)),
     ],
     "yellow": [
         ((20, 100, 110), (35, 255, 255)),
     ],
+    # Upper hue limit stops at pink's lower limit (was 165).
     "purple": [
-        ((125, 40, 35), (165, 255, 255)),
+        ((125, 40, 35), (154, 255, 255)),
     ],
 }
 
@@ -277,6 +379,16 @@ class SharedVisionState:
     def get_jpeg(self):
         with self.lock:
             return self.jpeg
+
+    def set_clean_frame(self, frame):
+        # Kept as an array and only JPEG-encoded when /raw is requested, so
+        # this costs nothing in normal running.
+        with self.lock:
+            self.clean_frame = frame
+
+    def get_clean_frame(self):
+        with self.lock:
+            return getattr(self, "clean_frame", None)
 
     def get_vision_json(self):
         with self.lock:
@@ -606,56 +718,30 @@ def get_homography_from_markers(markers):
     With 3 markers: affine transform (cv2.getAffineTransform) promoted to 3×3
       so transform_to_world works unchanged via cv2.perspectiveTransform.
 
-    Markers are classified as TL/TR/BL/BR relative to their centroid, then
-    mapped to the corners of a MARKER_SPACING_X_MM × MARKER_SPACING_Y_MM rectangle:
-        TL → (0, 0)    TR → (wx, 0)
-        BL → (0, wy)   BR → (wx, wy)
+    Each marker is looked up by ID in MARKER_WORLD_POSITIONS (the robot
+    arm's frame, mm); markers with unknown IDs are ignored. Matching by ID
+    rather than by image position means the mapping is right whatever way
+    round the camera looks at the mat - including the arm frame being a
+    mirror image of the camera's (image Y points down), which a pure
+    rotation of the old corner-based layout could not express.
 
     Returns a 3×3 float32 matrix, or None if markers are insufficient/degenerate.
     """
-    n = len(markers)
-    if n < 3:
+    known = [m for m in markers if int(m.get("id", -1)) in MARKER_WORLD_POSITIONS]
+    if len(known) < 3:
         return None
+    src = np.array([[m["center_x"], m["center_y"]] for m in known], dtype=np.float32)
+    dst = np.array([MARKER_WORLD_POSITIONS[int(m["id"])] for m in known], dtype=np.float32)
 
-    pts = np.array([[m["center_x"], m["center_y"]] for m in markers], dtype=np.float32)
-    centroid = pts.mean(axis=0)
-
-    corner_map = {}
-    for pt in pts:
-        key = (
-            "top" if pt[1] < centroid[1] else "bottom",
-            "left" if pt[0] < centroid[0] else "right",
-        )
-        if key in corner_map:
-            return None  # two markers in the same quadrant - degenerate
-        corner_map[key] = pt
-
-    wx = MARKER_SPACING_X_MM
-    wy = MARKER_SPACING_Y_MM
-    world_pos = {
-        ("top", "left"):     [0,  0 ],
-        ("top", "right"):    [wx, 0 ],
-        ("bottom", "right"): [wx, wy],
-        ("bottom", "left"):  [0,  wy],
-    }
-
-    if n == 4:
-        if len(corner_map) != 4:
-            return None
-        order = [("top", "left"), ("top", "right"), ("bottom", "right"), ("bottom", "left")]
-        src = np.array([corner_map[k] for k in order], dtype=np.float32)
-        dst = np.array([world_pos[k] for k in order], dtype=np.float32)
+    if len(known) >= 4:
         try:
-            return cv2.getPerspectiveTransform(src, dst)
+            # Least squares over all markers (exact for 4).
+            H, _ = cv2.findHomography(src, dst, 0)
+            return None if H is None else H.astype(np.float32)
         except cv2.error:
             return None
 
-    else:  # n == 3
-        if len(corner_map) != 3:
-            return None
-        keys = list(corner_map.keys())
-        src = np.array([corner_map[k] for k in keys], dtype=np.float32)
-        dst = np.array([world_pos[k] for k in keys], dtype=np.float32)
+    else:  # 3 markers
         try:
             M = cv2.getAffineTransform(src, dst)
             # Promote 2×3 affine to 3×3 so perspectiveTransform works unchanged.
@@ -737,11 +823,13 @@ def put_text_bg(img, text, org, font=cv2.FONT_HERSHEY_SIMPLEX, scale=0.6,
     cv2.putText(img, text, (x, y), font, scale, color, thickness, cv2.LINE_AA)
 
 
-def draw_coordinate_frame(frame, markers, frame_width, frame_height):
+def draw_coordinate_frame(frame, markers, frame_width, frame_height, homography=None):
     """
     Draw the mapped workspace boundary and X/Y axes on the high-res annotated frame.
     Works with 3 or 4 visible markers; draws an open polyline when one is missing.
-    The origin (0,0) is at the top-left marker; X points right, Y points down.
+    The axes are the robot arm's (see MARKER_WORLD_POSITIONS), drawn from the
+    middle of the marker rectangle via the homography, so they point the way
+    the arm's +X/+Y really run across the mat.
     """
     pts_norm = np.array(
         [[m["center_x"], m["center_y"]] for m in markers], dtype=np.float32
@@ -773,22 +861,25 @@ def draw_coordinate_frame(frame, markers, frame_width, frame_height):
     # Closed polygon if all 4 present, open polyline if only 3
     cv2.polylines(frame, [pixel_corners], n_found == 4, (255, 255, 0), 2)
 
-    # X axis (red) from TL→TR, Y axis (green) from TL→BL - only when TL is visible
-    tl = corner_map.get(("top", "left"))
-    tr = corner_map.get(("top", "right"))
-    bl = corner_map.get(("bottom", "left"))
-    if tl is not None:
-        origin_px = to_px(tl)
-        if tr is not None:
-            tr_px = to_px(tr)
-            cv2.arrowedLine(frame, origin_px, lerp_pt(origin_px, tr_px, 0.25), (0, 0, 255), 3, tipLength=0.3)
-            put_text_bg(frame, "X", lerp_pt(origin_px, tr_px, 0.28),
-                        scale=0.7, color=(0, 0, 255), thickness=2)
-        if bl is not None:
-            bl_px = to_px(bl)
-            cv2.arrowedLine(frame, origin_px, lerp_pt(origin_px, bl_px, 0.25), (0, 200, 0), 3, tipLength=0.3)
-            put_text_bg(frame, "Y", lerp_pt(origin_px, bl_px, 0.28),
-                        scale=0.7, color=(0, 200, 0), thickness=2)
+    # Arm X axis (red) and Y axis (green), 50 mm long, from the middle of the
+    # marker rectangle, labelled with that point's arm coordinates.
+    if homography is not None and MARKER_WORLD_POSITIONS:
+        try:
+            xs = [p[0] for p in MARKER_WORLD_POSITIONS.values()]
+            ys = [p[1] for p in MARKER_WORLD_POSITIONS.values()]
+            ox, oy = (min(xs) + max(xs)) / 2.0, (min(ys) + max(ys)) / 2.0
+            world = np.array([[ox, oy], [ox + 50, oy], [ox, oy + 50]], dtype=np.float32)
+            inv = np.linalg.inv(homography)
+            img = cv2.perspectiveTransform(world.reshape(-1, 1, 2), inv).reshape(-1, 2)
+            origin_px, x_px, y_px = (to_px(p) for p in img)
+            cv2.arrowedLine(frame, origin_px, x_px, (0, 0, 255), 3, tipLength=0.25)
+            put_text_bg(frame, "+X", lerp_pt(origin_px, x_px, 1.15), scale=0.7, color=(0, 0, 255), thickness=2)
+            cv2.arrowedLine(frame, origin_px, y_px, (0, 200, 0), 3, tipLength=0.25)
+            put_text_bg(frame, "+Y", lerp_pt(origin_px, y_px, 1.15), scale=0.7, color=(0, 200, 0), thickness=2)
+            put_text_bg(frame, f"({ox:.0f},{oy:.0f})", (origin_px[0] + 8, origin_px[1] + 24),
+                        scale=0.55, color=(255, 255, 255), thickness=1)
+        except (np.linalg.LinAlgError, cv2.error):
+            pass
 
     if n_found == 3:
         put_text_bg(frame, "3/4 markers (affine)", (10, frame_height - 10),
@@ -841,6 +932,51 @@ def update_marker_tracks(corners, ids):
 block_tracks = []
 
 
+def _record_block_sample(track, det):
+    """Add a detection's world position/rotation to its track's history."""
+    if "world_x_mm" not in det or "world_y_mm" not in det:
+        return
+    sample = (det["world_x_mm"], det["world_y_mm"], det.get("rotation_deg", 0.0))
+    history = track.setdefault("history", [])
+    if history:
+        mx = float(np.median([h[0] for h in history]))
+        my = float(np.median([h[1] for h in history]))
+        if math.hypot(sample[0] - mx, sample[1] - my) > BLOCK_MOVE_RESET_MM:
+            # One far reading is a glitch (dropped); two in a row means the
+            # block really moved, so start the history again from here.
+            track["far_count"] = track.get("far_count", 0) + 1
+            if track["far_count"] < 2:
+                return
+            history.clear()
+        track["far_count"] = 0
+    history.append(sample)
+    del history[:-BLOCK_SMOOTH_FRAMES]
+
+
+def _smoothed_block(track):
+    """The track's latest detection with position/rotation from its history."""
+    block = dict(track["data"])
+    history = track.get("history")
+    if history and len(history) > 1:
+        block["world_x_mm"] = round(float(np.median([h[0] for h in history])), 1)
+        block["world_y_mm"] = round(float(np.median([h[1] for h in history])), 1)
+        # Rotation repeats every 90°, so a plain median breaks for readings
+        # either side of the ±45° fold (44 and -44 are 2° apart, not 88°).
+        # Take a circular mean on the 4x angle as a reference, then the
+        # median of each reading's folded offset from it - a median, because
+        # the per-frame angle has occasional 15-20° outliers that a mean
+        # would be dragged by (a square cube read -13° that way).
+        quad = [math.radians(h[2] * 4.0) for h in history]
+        ref = math.degrees(math.atan2(sum(math.sin(a) for a in quad), sum(math.cos(a) for a in quad))) / 4.0
+        offsets = [((h[2] - ref + 45.0) % 90.0) - 45.0 for h in history]
+        rotation = ((ref + float(np.median(offsets)) + 45.0) % 90.0) - 45.0
+        block["rotation_deg"] = round(rotation, 1)
+    if "world_x_mm" in block and "world_y_mm" in block:
+        block["world_x_mm"] = round(block["world_x_mm"] + BLOCK_OFFSET_X_MM, 1)
+        block["world_y_mm"] = round(block["world_y_mm"] + BLOCK_OFFSET_Y_MM, 1)
+    return block
+
+
 def update_block_tracks(detections):
     """
     Debounce colour-block detections across frames the same way as
@@ -869,6 +1005,7 @@ def update_block_tracks(detections):
 
         if best_i is not None:
             track["data"] = unmatched.pop(best_i)
+            _record_block_sample(track, track["data"])
             track["present"] = min(track["present"] + 1, TRACK_STABILITY_FRAMES)
             track["absent"] = 0
             track["_matched"] = True
@@ -883,22 +1020,22 @@ def update_block_tracks(detections):
             block_tracks.remove(track)
 
     for det in unmatched:
-        block_tracks.append(
-            {
-                "color": det["color"],
-                "data": det,
-                "present": 1,
-                "absent": 0,
-                "confirmed": False,
-            }
-        )
+        track = {
+            "color": det["color"],
+            "data": det,
+            "present": 1,
+            "absent": 0,
+            "confirmed": False,
+        }
+        _record_block_sample(track, det)
+        block_tracks.append(track)
 
     confirmed = [track for track in block_tracks if track["confirmed"]]
     confirmed.sort(key=lambda track: (track["data"]["center_y"], track["data"]["center_x"]))
 
     output = []
     for index, track in enumerate(confirmed):
-        block = dict(track["data"])
+        block = _smoothed_block(track)
         block["index"] = index
         output.append(block)
     return output
@@ -1009,6 +1146,39 @@ def contour_bottom_envelope(contour, bin_px=2):
     return np.array(points, dtype=np.float32)
 
 
+def dominant_edge_angle(world, step=2, keep_within_deg=20.0):
+    """
+    Rotation (-45..45°) of a cube's base from its ground-contact edge points
+    (mat mm, ordered left to right): the length-weighted dominant direction
+    of the short segments between points `step` apart, folded mod 90° so
+    the two visible base edges (perpendicular) vote for the same angle.
+    Segments more than keep_within_deg off that first estimate - the
+    rounded corners and blur at the ends - are dropped and the rest
+    averaged.
+
+    Replaces the minAreaRect angle, which for these small rounded cubes
+    (~25 px across) is decided by the soft corners rather than the edges:
+    tested against cubes set by hand, a cube square to the mat read -10.5°
+    and the same cube turned to 30° read -11.8°; this read -4° and 29.9°.
+    Returns None if there are too few points.
+    """
+    if len(world) < step + 2:
+        return None
+    seg = world[step:] - world[:-step]
+    length = np.hypot(seg[:, 0], seg[:, 1])
+    if length.sum() <= 0:
+        return None
+    ang = np.degrees(np.arctan2(seg[:, 1], seg[:, 0]))
+    quad = np.radians(ang * 4.0)
+    ref = math.degrees(math.atan2(float((length * np.sin(quad)).sum()),
+                                  float((length * np.cos(quad)).sum()))) / 4.0
+    offset = ((ang - ref + 45.0) % 90.0) - 45.0
+    keep = np.abs(offset) < keep_within_deg
+    if keep.sum() >= 2 and length[keep].sum() > 0:
+        ref += float(np.average(offset[keep], weights=length[keep]))
+    return ((ref + 45.0) % 90.0) - 45.0
+
+
 def measure_block_footprint(block, homography, frame_width, frame_height):
     """
     Work out where a block candidate sits on the mat and how it is turned,
@@ -1050,7 +1220,10 @@ def measure_block_footprint(block, homography, frame_width, frame_height):
     long_side, short_side = max(rw, rh), min(rw, rh)
     if long_side <= 0:
         return False
-    if abs(long_side - BLOCK_SIZE_MM) > BLOCK_SIZE_TOLERANCE * BLOCK_SIZE_MM:
+    # Match to the nearest of the cube sizes in use (relative difference, so
+    # the tolerance band scales with the cube).
+    cube_size = min(BLOCK_SIZES_MM, key=lambda s: abs(long_side - s) / s)
+    if abs(long_side - cube_size) > BLOCK_SIZE_TOLERANCE * cube_size:
         return False
 
     # Viewing direction on the ground plane for this block's image column.
@@ -1065,21 +1238,27 @@ def measure_block_footprint(block, homography, frame_width, frame_height):
     else:
         view_dir = np.array([0.0, -1.0])
 
-    hidden_depth = max(0.0, BLOCK_SIZE_MM - short_side)
+    hidden_depth = max(0.0, cube_size - short_side)
     base_center = np.array([cx, cy], dtype=np.float64) + view_dir * (hidden_depth / 2.0)
 
     block["world_x_mm"] = round(float(base_center[0]), 1)
     block["world_y_mm"] = round(float(base_center[1]), 1)
     # A square repeats every 90°; fold to -45..45 so a cube that is nearly
     # aligned with the mat reads as a small +/- angle rather than jittering
-    # between ~2° and ~88° from frame to frame.
-    block["rotation_deg"] = round(((float(angle) + 45.0) % 90.0) - 45.0, 1)
+    # between ~2° and ~88° from frame to frame. From the dominant direction
+    # of the ground-contact edges, not the minAreaRect angle - see
+    # dominant_edge_angle(). The rect angle is only the fallback.
+    rotation = dominant_edge_angle(world)
+    if rotation is None:
+        rotation = ((float(angle) + 45.0) % 90.0) - 45.0
+    block["rotation_deg"] = round(rotation, 1)
     block["size_mm"] = round(float(long_side), 1)
+    block["cube_size_mm"] = cube_size
 
     # Estimated base square, back in image space for the overlay.
     try:
-        half = BLOCK_SIZE_MM / 2.0
-        theta = math.radians(float(angle))
+        half = cube_size / 2.0
+        theta = math.radians(rotation)
         ux = np.array([math.cos(theta), math.sin(theta)])
         uy = np.array([-math.sin(theta), math.cos(theta)])
         square = np.array([
@@ -1265,7 +1444,10 @@ def undistort_frame(frame):
                 f = w / 2.0
                 K = np.array([[f, 0, w / 2.0], [0, f, h / 2.0], [0, 0, 1]], dtype=np.float64)
                 D = np.array([calibration["k1"], calibration["k2"], 0, 0, 0], dtype=np.float64)
-                maps = cv2.initUndistortRectifyMap(K, D, None, K, (w, h), cv2.CV_16SC2)
+                new_k = K.copy()
+                new_k[0, 0] *= LENS_OUTPUT_SCALE
+                new_k[1, 1] *= LENS_OUTPUT_SCALE
+                maps = cv2.initUndistortRectifyMap(K, D, None, new_k, (w, h), cv2.CV_16SC2)
             else:
                 K = calibration["camera_matrix"].copy()
                 cw, ch = calibration["image_width"], calibration["image_height"]
@@ -1323,7 +1505,7 @@ def process_frame(frame, detectors):
     if len(markers) >= 3:
         homography = get_homography_from_markers(markers)
         if homography is not None:
-            draw_coordinate_frame(annotated, markers, frame_width, frame_height)
+            draw_coordinate_frame(annotated, markers, frame_width, frame_height, homography)
 
     # Downscale annotated frame to stream resolution for output.
     stream_frame = cv2.resize(
@@ -1337,6 +1519,7 @@ def process_frame(frame, detectors):
             clean_small = cv2.resize(
                 frame, (STREAM_WIDTH, STREAM_HEIGHT), interpolation=cv2.INTER_AREA
             )
+            state.set_clean_frame(clean_small)
             raw_blocks = detect_color_blocks(clean_small)
             # Drop anything overlapping a detected marker's own footprint -
             # see marker_exclusion_boxes() for why (JPEG colour fringing at
@@ -1362,7 +1545,8 @@ def process_frame(frame, detectors):
                     if not measure_block_footprint(block, homography, STREAM_WIDTH, STREAM_HEIGHT):
                         continue
                     wx, wy = block["world_x_mm"], block["world_y_mm"]
-                    if -margin <= wx <= MARKER_SPACING_X_MM + margin and -margin <= wy <= MARKER_SPACING_Y_MM + margin:
+                    if (WORKSPACE_MIN_X - margin <= wx <= WORKSPACE_MAX_X + margin
+                            and WORKSPACE_MIN_Y - margin <= wy <= WORKSPACE_MAX_Y + margin):
                         in_bounds.append(block)
                 filtered_blocks = in_bounds
             else:
@@ -1479,6 +1663,24 @@ class VisionHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(jpeg)))
             self.end_headers()
             self.wfile.write(jpeg)
+            return
+
+        if path == "/raw":
+            # The un-annotated frame colour detection ran on (stream
+            # resolution, PNG so no JPEG colour artefacts) - for tuning
+            # COLOR_RANGES against what the detector actually sees.
+            clean = state.get_clean_frame()
+            ok, png = cv2.imencode(".png", clean) if clean is not None else (False, None)
+            if not ok:
+                self.send_error(503, "No camera frame yet")
+                return
+            body = png.tobytes()
+            self.send_response(200)
+            self.send_header("Cache-Control", "no-cache, private")
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
             return
 
         if path == "/vision":

@@ -459,8 +459,15 @@ With the camera low and looking across the mat rather than down on it, the
 vision script measures each block from the edges where it touches the mat:
 `world_x_mm`/`world_y_mm` are the centre of the cube's base, `rotation_deg`
 is its turn about the vertical in the mat's frame (-45..45°), and a candidate is
-only accepted if its ground footprint is cube-sized (`ROBOT_ARM_BLOCK_SIZE_MM`,
-default 30 mm, ±45%). Set the size to match your cubes if they differ.
+only accepted if its ground footprint is cube-sized: within ±45% of the nearest
+size in `ROBOT_ARM_BLOCK_SIZES_MM` (default `30,16` — both cube sets in use).
+The matched size is reported as `cube_size_mm`, alongside the measured
+`size_mm`. Change the list to match your cubes if they differ.
+
+If the arm consistently lands a few mm off every cube in the same direction,
+`ROBOT_ARM_BLOCK_OFFSET_MM` ("x,y", default `0,5`) is added to every reported
+block position. It changes only the numbers sent out — the mat filter and the
+overlay still use the true marker frame.
 
 ---
 

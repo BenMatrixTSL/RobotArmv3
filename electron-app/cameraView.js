@@ -102,7 +102,8 @@ var CAMERA_DETECTION_SWATCH_COLORS = {
     green: '#27ae60',
     blue: '#2980b9',
     yellow: '#f1c40f',
-    purple: '#8e44ad'
+    purple: '#8e44ad',
+    pink: '#ff6fb5'
 };
 
 function renderCameraDetectionsTable(blocks) {

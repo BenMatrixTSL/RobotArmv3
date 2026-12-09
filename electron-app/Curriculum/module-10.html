@@ -255,7 +255,7 @@
     <p>The vision service finds blocks in four steps:</p>
     <ol>
       <li><strong>Convert to HSV.</strong> Each pixel's RGB values are converted into <strong>Hue</strong> (which colour - red, yellow, green…), <strong>Saturation</strong> (how strong the colour is) and <strong>Value</strong> (how bright it is).</li>
-      <li><strong>Threshold.</strong> For each colour it looks for pixels whose hue, saturation and value fall inside a set range. The result is a black-and-white "mask" showing only the matching pixels. The arm looks for <strong>red, green, blue, yellow and purple</strong>.</li>
+      <li><strong>Threshold.</strong> For each colour it looks for pixels whose hue, saturation and value fall inside a set range. The result is a black-and-white "mask" showing only the matching pixels. The arm looks for <strong>red, green, blue, yellow, purple and pink</strong>.</li>
       <li><strong>Filter by shape.</strong> Patches that are too small (noise) or too big (a shirt sleeve), not roughly square, or full of holes are thrown away, and so is anything outside the mat. What is left should be the top faces of blocks.</li>
       <li><strong>Check it is stable.</strong> A block must be seen in <strong>5 frames in a row</strong> before it is reported, and missing for 5 frames before it is removed. This stops a block flickering in and out of the list.</li>
     </ol>
