@@ -13,7 +13,10 @@
 
   <!-- ================= JOINT 1 ================= -->
   <!-- Base Yaw -->
-  <joint name="joint1_base_yaw" type="revolute">
+  <!-- zero_offset_degrees: servo 0 = arm rotated 90 deg anticlockwise (viewed from above)
+       from world +X, i.e. pointing along +Y. Negative because the axis is 0 0 -1
+       (checked on the arm 2026-12-07: base faces +Y at joint 1 = 0). -->
+  <joint name="joint1_base_yaw" type="revolute" zero_offset_degrees="-90">
     <parent link="base_link"/>
     <child link="link1"/>
     <origin xyz="0 0 0.036" rpy="0 0 0"/>
