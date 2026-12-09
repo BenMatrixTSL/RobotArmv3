@@ -966,7 +966,13 @@ async function initializeServos() {
             await servo.open();
             servos[i] = servo;
             log(`Pinging servo ${i + 1} (ID: ${SERVO_IDS[i]})...`);
-            const alive = await servo.ping();
+            // Retry: a burst of junk on the bus at power-up (e.g. a device
+            // booting) can spoil the first ping of an otherwise healthy servo.
+            let alive = false;
+            for (let attempt = 1; attempt <= 3 && !alive; attempt++) {
+                if (attempt > 1) await new Promise(r => setTimeout(r, 100));
+                alive = await servo.ping();
+            }
             if (!alive) {
                 log(`Servo ${i + 1} did not respond to ping — skipping`);
                 servos[i] = null;

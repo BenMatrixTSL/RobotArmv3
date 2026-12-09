@@ -1036,10 +1036,20 @@ class ServoController {
                 this.responseTimeout = null;
             }
             this.responseResolve = null;
-            
+            this.responseReject = null;
+
             // Set up response handler BEFORE sending packet to avoid race condition
             const pingPromise = new Promise((resolve) => {
+                // handleIncomingData() calls responseReject on an RX buffer
+                // overflow (junk on the bus, e.g. a device booting). Without it
+                // the overflow path cancelled our timeout and this promise
+                // never settled, hanging servo init (and the server) forever.
+                this.responseReject = () => {
+                    this.clearPendingBusTransaction(10);
+                    resolve(false);
+                };
                 this.responseResolve = (result) => {
+                    this.responseReject = null;
                     if (this.responseTimeout) {
                         clearTimeout(this.responseTimeout);
                         this.responseTimeout = null;
@@ -1057,6 +1067,7 @@ class ServoController {
                     if (DEBUG) console.log(`[DEBUG Servo ${this.servoId}] Ping timeout - no response received`);
                     this.rxDrainUntilMs = Date.now() + 10;
                     this.responseResolve = null;
+                    this.responseReject = null;
                     this.pendingResponse = null;
                     resolve(false);
                 }, 200);
