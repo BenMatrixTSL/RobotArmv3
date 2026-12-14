@@ -141,6 +141,53 @@ Control-session enforcement for `executeLinearMove` is checked manually against 
 
 None of these have named wrapper methods in `robotArmClient.js` beyond the generic `sendCommand`/`sendRequest` — the app sends them with raw command strings.
 
+### ST3215 gripper (ID 8) instead of the ESP32
+
+An end tool can be built on an ST3215 servo at bus ID 8 instead of the ESP32 board. Only one of the two is fitted at a time. `toolGetIdentity` asks whichever kind answered last first, then the other: the reply carries `kind: 'esp32'` or `kind: 'st3215'`. For the ST3215 gripper `toolTypeId` is 4 (the `ST3215 gripper` entry in `kinematics.urdf`), and the version fields are `null`.
+
+While the ST3215 gripper is the fitted tool, `toolPing`, `toolSetServoEnabled`, `toolSetServoPosition`, `toolSetServoAngle`, `toolSetServoEnabledAndAngle` and `toolGetServoState` drive it instead, so Gripper Open/Close, M10/M11 and RAPID GripperOpen/GripperClose work unchanged. Their angle (0 = closed, 180 = open) maps linearly between two servo positions. `toolGetServoState` also returns `kind`, `load`, `temperature` and `isMoving`. The ESP32-only commands (PWM, currents, ADC, slew, watchdog, faults, reset) reply with an error that names the fitted tool instead of timing out. Unlike the ESP32's hobby servo, which goes slack 2 s after each move, the ST3215 keeps gripping while the arm's torque is on, with its grip force capped by its RAM torque limit.
+
+Settings (environment variables of the server service, read by `servoWorker.js`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ROBOT_ARM_ST3215_TOOL_ID` | `8` | Bus ID of the gripper servo; `0` disables it |
+| `ROBOT_ARM_ST3215_TOOL_TYPE` | `4` | `<end_tool id>` reported for it, which sets the kinematics TCP |
+| `ROBOT_ARM_GRIPPER_CLOSED_STEPS` | `2048` | Servo position when closed (angle 0) |
+| `ROBOT_ARM_GRIPPER_OPEN_STEPS` | `3072` | Servo position when open (angle 180) |
+| `ROBOT_ARM_GRIPPER_TORQUE_PCT` | `50` | Grip force, as the servo's torque limit (%) |
+| `ROBOT_ARM_GRIPPER_SPEED` | `2000` | Open/close speed, steps/s |
+
+---
+
+## 7a. Joint 2 second motor (ID 7)
+
+Joint 2 can be driven by two ST3215s, one each side. The second (the "follower", ID 7) is not a joint of its own: every write for joint 2 (move, linear-path waypoint, torque on/off, speed, acceleration, trainee trim) goes to ID 2 and is then repeated to ID 7. It is mounted mirrored, so it turns the opposite way for the same joint angle. Reads (status, EEPROM, the Calibration page) stay with ID 2.
+
+The two motors must never fight, so the follower is **parked** (made limp by setting its RAM torque limit to 0; switching its torque off is not enough, as the bus heartbeat turns torque back on for every ID) when:
+
+- at start-up or a rescan, it reads more than 4° away from ID 2. The log and the warning give the `ROBOT_ARM_J2_FOLLOWER_OFFSET_STEPS` that would line them up at the current pose;
+- a write to it fails or is not acknowledged;
+- it reads more than 4° away from ID 2 for 5 polls in a row while both are still;
+- ID 2 itself is missing.
+
+Joint 2 then keeps working on ID 2 alone. `rescanServos` checks the follower again and, if it is now in line, sets its goal to where it is, restores its torque limit and puts it back to work.
+
+| Where | What |
+|---|---|
+| `status` → `joints[1].follower` | `{servoId, present, parked, fault, angleDegrees, load, loadSigned, temperature, voltage, torqueEnabled, isMoving, readStale, lastGoodAt}` |
+| `jointConfigs` → `joints[1].follower` | `{servoId, present, parked, fault}` |
+| `rescanServos` reply → joint 2 entry | `follower: {servoId, present, parked, fault}` |
+| Broadcast `jointFollowerFault` | `{type, joint, servoId, message}` when the follower is parked; the app shows the message |
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ROBOT_ARM_J2_FOLLOWER_ID` | `7` | Bus ID of the second motor; `0` = joint 2 has one motor |
+| `ROBOT_ARM_J2_FOLLOWER_DIRECTION` | `-1` | `-1` mirrored, `1` same way round |
+| `ROBOT_ARM_J2_FOLLOWER_OFFSET_STEPS` | `0` | Steps added to the follower so both motors agree on 0° |
+
+With no servo at ID 7 nothing changes: joint 2 runs on ID 2 as before.
+
 ### Calibration page raw register access
 
 | Command | Description | Requires | Params | Response | Wrapper |

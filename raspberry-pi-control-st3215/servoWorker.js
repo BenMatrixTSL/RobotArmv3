@@ -42,6 +42,73 @@ const SERIAL_PORT = process.env.SERIAL_PORT || '/dev/serial0';
 const SERIAL_BAUDRATE = 1000000;
 const JOINT_COUNT = 6;
 const SERVO_IDS = [1, 2, 3, 4, 5, 6];
+
+function intEnv(name, fallback) {
+    const v = parseInt(process.env[name], 10);
+    return Number.isFinite(v) ? v : fallback;
+}
+
+// ----- Second motor on joint 2 ("follower") -----
+// Joint 2 can be driven by two ST3215s, one on each side of the joint. The
+// second motor (ID 7 by default) is not a joint of its own: every command for
+// joint 2 - move, torque, speed, acceleration, trim - goes to ID 2 and is then
+// repeated to the follower. It is mounted mirrored, so it turns the opposite
+// way for the same joint angle (direction -1).
+//
+// Two motors on one joint must never fight. If the follower is out of line
+// with ID 2 at start-up, stops answering, or drifts away from it, it is
+// "parked": its RAM torque limit is set to 0 so it goes limp (switching its
+// torque off is not enough - the bus heartbeat turns torque back on for every
+// ID). Joint 2 then runs on ID 2 alone, and a rescan tries the follower again.
+//
+//   ROBOT_ARM_J2_FOLLOWER_ID            servo ID, default 7 (0 = no follower)
+//   ROBOT_ARM_J2_FOLLOWER_DIRECTION     -1 mirrored (default) or 1
+//   ROBOT_ARM_J2_FOLLOWER_OFFSET_STEPS  steps to add so both motors agree on
+//                                       0°, default 0. The start-up check logs
+//                                       the value to use if they don't.
+const JOINT_FOLLOWERS = {};
+(function configureFollowers() {
+    const id = intEnv('ROBOT_ARM_J2_FOLLOWER_ID', 7);
+    if (id > 0 && id < 253) {
+        JOINT_FOLLOWERS[1] = {
+            id,
+            direction: intEnv('ROBOT_ARM_J2_FOLLOWER_DIRECTION', -1) < 0 ? -1 : 1,
+            offsetSteps: intEnv('ROBOT_ARM_J2_FOLLOWER_OFFSET_STEPS', 0)
+        };
+    }
+})();
+// How far apart (deg) the two motors may read while still, and for how many
+// polls in a row, before the follower is parked.
+const FOLLOWER_MAX_MISMATCH_DEG = 4;
+const FOLLOWER_MISMATCH_POLLS   = 5;
+
+// ----- ST3215 gripper end tool -----
+// An end tool built on an ST3215 servo instead of the ESP32 board (ID 64).
+// Only one of the two is fitted at a time. When the ESP32 does not answer and
+// this ID does, the existing tool hobby-servo commands (Gripper Open/Close,
+// G-code M10/M11, RAPID GripperOpen/Close, the End Tool slider) drive this
+// servo instead, so the app needs no separate gripper commands. Their 0-180°
+// angle maps linearly from CLOSED to OPEN steps.
+//
+//   ROBOT_ARM_ST3215_TOOL_ID           servo ID, default 8 (0 = disabled)
+//   ROBOT_ARM_ST3215_TOOL_TYPE         <end_tool id> in kinematics.urdf, default 4
+//   ROBOT_ARM_GRIPPER_CLOSED_STEPS     servo position when closed, default 2048
+//   ROBOT_ARM_GRIPPER_OPEN_STEPS       servo position when open, default 3072
+//   ROBOT_ARM_GRIPPER_TORQUE_PCT       grip force as a torque limit, default 50
+//   ROBOT_ARM_GRIPPER_SPEED            steps/s, default 2000
+// Unlike the ESP32's hobby servo, which goes slack 2 s after each move, the
+// ST3215 keeps gripping for as long as the arm's torque is on.
+const ST3215_TOOL_ID         = intEnv('ROBOT_ARM_ST3215_TOOL_ID', 8);
+const ST3215_TOOL_TYPE       = intEnv('ROBOT_ARM_ST3215_TOOL_TYPE', 4);
+const GRIPPER_CLOSED_STEPS   = intEnv('ROBOT_ARM_GRIPPER_CLOSED_STEPS', 2048);
+const GRIPPER_OPEN_STEPS     = intEnv('ROBOT_ARM_GRIPPER_OPEN_STEPS', 3072);
+const GRIPPER_TORQUE_PCT     = Math.max(0, Math.min(100, intEnv('ROBOT_ARM_GRIPPER_TORQUE_PCT', 50)));
+const GRIPPER_SPEED          = Math.max(1, intEnv('ROBOT_ARM_GRIPPER_SPEED', 2000));
+// Tool hobby-servo commands the ST3215 gripper answers in place of the ESP32.
+const ST3215_GRIPPER_COMMANDS = {
+    toolPing: true, toolSetServoEnabled: true, toolSetServoPosition: true, toolSetServoAngle: true,
+    toolSetServoEnabledAndAngle: true, toolGetServoState: true
+};
 const DEBUG = false;
 const PERF_DEBUG = false;
 const VERBOSE_LOG = process.env.VERBOSE_LOG === '1';
@@ -174,6 +241,14 @@ const BUS_TICK_OP_TIMEOUT_MS = 8000;
 let sharedSerialPort     = null;
 const servos             = [];
 let endTool              = null;
+// Joint 2's second motor (see JOINT_FOLLOWERS): controller and state per joint index.
+const followerServos     = [];
+const followerState      = [];
+// ST3215 gripper (see ST3215_TOOL_ID) and which end tool answered last:
+// 'esp32', 'st3215' or null.
+let st3215Tool           = null;
+let st3215ToolReady      = false;
+let activeToolKind       = null;
 let allServoControllers  = [];
 const jointStatusCache   = [];
 const jointSettingsCache = [];
@@ -325,11 +400,17 @@ function routeIncomingSerialData(data) {
     if (endTool && typeof endTool.handleIncomingData === 'function') {
         endTool.handleIncomingData(data);
     }
+    for (const f of followerServos) {
+        if (f) f.handleIncomingData(data);
+    }
+    if (st3215Tool) st3215Tool.handleIncomingData(data);
 }
 
 function refreshDataRoutingControllers() {
     allServoControllers = servos.filter(s => s !== null);
     if (endTool) allServoControllers.push(endTool);
+    for (const f of followerServos) if (f) allServoControllers.push(f);
+    if (st3215Tool) allServoControllers.push(st3215Tool);
 }
 
 // ===== Joint Status Cache =====
@@ -341,6 +422,7 @@ function getJointStatusSnapshot() {
     const snapshot = [];
     for (let i = 0; i < JOINT_COUNT; i++) {
         snapshot.push(jointStatusCache[i] ? { ...jointStatusCache[i] } : defaultJointStatus(i + 1));
+        if (JOINT_FOLLOWERS[i]) snapshot[i].follower = followerSnapshot(i);
     }
     return snapshot;
 }
@@ -366,6 +448,10 @@ function rebuildJointConfigsCache() {
         joints.push(servos[i] !== null
             ? { jointNumber: i + 1, servoId: servos[i].servoIdNumber, available: true, zeroTrimDegrees }
             : { jointNumber: i + 1, servoId: SERVO_IDS[i], available: false, zeroTrimDegrees });
+        if (JOINT_FOLLOWERS[i]) {
+            const f = followerSnapshot(i);
+            joints[i].follower = { servoId: f.servoId, present: f.present, parked: f.parked, fault: f.fault };
+        }
     }
     cachedJointConfigs = { count: discovered, total: JOINT_COUNT, joints };
     process.send({ type: 'jointConfigs', count: discovered, total: JOINT_COUNT, joints });
@@ -559,6 +645,7 @@ async function refreshSingleJointStatusFromBus(jointIndex) {
         }
         vlog(`[POLL] joint=${jointNum} pos=${status.position} angle=${status.angleDegrees.toFixed(1)} torque=${status.torqueEnabled} moving=${status.isMoving}`);
         jointStatusCache[jointIndex] = { joint: jointNum, available: true, ...status, stepPosition: status.position, readStale: false, lastGoodAt: Date.now() };
+        if (followerServos[jointIndex]) await pollFollower(jointIndex, status);
     } catch (error) {
         const isThermal = error.message && error.message.toLowerCase().includes('temperature');
         servoConsecFails[jointIndex]++;
@@ -766,6 +853,8 @@ function clearAllServoPendingTransactions() {
         if (servo && typeof servo.clearPendingBusTransaction === 'function') servo.clearPendingBusTransaction();
     }
     if (endTool && typeof endTool.clearPendingBusTransaction === 'function') endTool.clearPendingBusTransaction();
+    for (const f of followerServos) if (f) f.clearPendingBusTransaction();
+    if (st3215Tool) st3215Tool.clearPendingBusTransaction();
 }
 
 function scheduleImmediateCommand(msg) {
@@ -925,6 +1014,300 @@ async function runImmediateCommand(msg, moreMovesQueued) {
     }
 }
 
+// ===== Joint 2 second motor (follower) =====
+function followerStateFor(jointIndex) {
+    if (!followerState[jointIndex]) {
+        followerState[jointIndex] = { parked: true, fault: null, status: null, mismatchCount: 0 };
+    }
+    return followerState[jointIndex];
+}
+
+function followerSnapshot(jointIndex) {
+    const cfg = JOINT_FOLLOWERS[jointIndex];
+    const st  = followerStateFor(jointIndex);
+    return {
+        servoId: cfg.id,
+        present: !!followerServos[jointIndex],
+        parked: st.parked,
+        fault: st.fault,
+        ...(st.status || {})
+    };
+}
+
+/**
+ * Wraps a joint's main servo so every write also goes to that joint's
+ * follower. Reads (status, position, EEPROM) stay with the main servo, and
+ * anything not listed here is passed straight through to it.
+ */
+function gangServo(jointIndex, leader) {
+    const cfg = JOINT_FOLLOWERS[jointIndex];
+    if (!cfg || !leader || leader.isGanged) return leader;
+    // Main servo first. If its write throws, the follower is left alone, so
+    // both keep the same old goal instead of splitting.
+    const both = (name, what) => async (...args) => {
+        const result = await leader[name](...args);
+        await followerWrite(jointIndex, what, f => f[name](...args));
+        return result;
+    };
+    const overrides = {
+        isGanged: true,
+        moveToAngle: both('moveToAngle', 'move'),
+        startServo: both('startServo', 'torque on'),
+        stopServo: both('stopServo', 'torque off'),
+        setSpeed: both('setSpeed', 'speed'),
+        setAcceleration: both('setAcceleration', 'acceleration'),
+        // A trainee trim shifts where the whole joint calls 0°. The follower
+        // sees that same rotation mirrored, so its trim is the offset minus it.
+        setZeroTrimSteps: (trimSteps) => {
+            leader.setZeroTrimSteps(trimSteps);
+            const f = followerServos[jointIndex];
+            if (f) f.setZeroTrimSteps(cfg.offsetSteps - (Math.round(trimSteps) || 0));
+        }
+    };
+    return new Proxy(leader, {
+        get(target, prop) {
+            if (Object.prototype.hasOwnProperty.call(overrides, prop)) return overrides[prop];
+            const value = target[prop];
+            return typeof value === 'function' ? value.bind(target) : value;
+        }
+    });
+}
+
+async function followerWrite(jointIndex, what, writeFn) {
+    const f  = followerServos[jointIndex];
+    const st = followerStateFor(jointIndex);
+    if (!f || st.parked) return;
+    let ok;
+    try {
+        ok = await writeFn(f);
+    } catch (error) {
+        await parkFollower(jointIndex, `${what} failed (${formatCommandError(error)})`);
+        return;
+    }
+    // startServo()/stopServo() report failure by returning false.
+    if (ok === false) await parkFollower(jointIndex, `${what} was not acknowledged`);
+}
+
+/** Makes the follower limp so it cannot fight the main servo. */
+async function parkFollower(jointIndex, reason) {
+    const cfg = JOINT_FOLLOWERS[jointIndex];
+    const st  = followerStateFor(jointIndex);
+    const f   = followerServos[jointIndex];
+    const jointNum = jointIndex + 1;
+    st.parked = true;
+    st.fault  = reason;
+    st.mismatchCount = 0;
+    log(`[J${jointNum} FOLLOWER] ID ${cfg.id} switched off (torque limit 0): ${reason}`, true);
+    if (f) {
+        try { await f.setTorqueLimit(0); } catch (e) { log(`[J${jointNum} FOLLOWER] could not set torque limit 0: ${formatCommandError(e)}`, true); }
+        try { await f.stopServo(); } catch (_) {}
+    }
+    rebuildJointConfigsCache();
+    try {
+        process.send({ type: 'jointFollowerFault', joint: jointNum, servoId: cfg.id,
+            message: `Joint ${jointNum} second motor (ID ${cfg.id}) switched off: ${reason}.` +
+                (servos[jointIndex] ? ` Joint ${jointNum} is running on ID ${SERVO_IDS[jointIndex]} alone.` : '') });
+    } catch (_) {}
+}
+
+/** Lines the follower up with the main servo, then gives it its torque back. */
+async function unparkFollower(jointIndex) {
+    const cfg = JOINT_FOLLOWERS[jointIndex];
+    const st  = followerStateFor(jointIndex);
+    const f   = followerServos[jointIndex];
+    const leader = servos[jointIndex];
+    // Goal = where the main servo is now, while still limp, so it cannot jump
+    // when its torque limit comes back.
+    const leaderSteps = await leader.getPosition();
+    if (!(leaderSteps >= 0)) throw new Error('could not read the main servo position');
+    await f.moveToAngle(leader.stepsToAngle(leaderSteps), 200);
+    let maxTorquePct = 100;
+    try { maxTorquePct = await f.readMaxTorque(); } catch (_) { /* keep 100 */ }
+    await f.setTorqueLimit(maxTorquePct);
+    if (servoTorqueEnabled[jointIndex]) await f.startServo(); else await f.stopServo();
+    st.parked = false;
+    st.fault  = null;
+    st.mismatchCount = 0;
+    log(`[J${jointIndex + 1} FOLLOWER] ID ${cfg.id} in line with ID ${SERVO_IDS[jointIndex]} - driving joint ${jointIndex + 1} together (torque limit ${maxTorquePct}%)`);
+}
+
+/**
+ * Finds each configured follower, checks it is in line with its main servo,
+ * and puts it to work, or parks it. Run at start-up and on every rescan.
+ */
+async function setupFollowers() {
+    for (const key of Object.keys(JOINT_FOLLOWERS)) {
+        const jointIndex = Number(key);
+        const jointNum = jointIndex + 1;
+        const cfg = JOINT_FOLLOWERS[jointIndex];
+        const st  = followerStateFor(jointIndex);
+        try {
+            if (!followerServos[jointIndex]) {
+                const f = new RobotArm.ServoController(jointNum, sharedSerialPort, cfg.id, SERIAL_BAUDRATE);
+                await f.open();
+                f.setDirection(cfg.direction);
+                followerServos[jointIndex] = f;
+                refreshDataRoutingControllers();
+            }
+            const f = followerServos[jointIndex];
+            f.setZeroTrimSteps(cfg.offsetSteps - jointZeroTrimSteps[jointIndex]);
+
+            let alive = false;
+            for (let attempt = 1; attempt <= 3 && !alive; attempt++) {
+                if (attempt > 1) await new Promise(r => setTimeout(r, 100));
+                alive = await f.ping();
+            }
+            if (!alive) {
+                followerServos[jointIndex] = null;
+                refreshDataRoutingControllers();
+                st.parked = true;
+                st.fault = null;
+                st.status = null;
+                log(`[J${jointNum} FOLLOWER] ID ${cfg.id} not found - joint ${jointNum} runs on ID ${SERVO_IDS[jointIndex]} alone`);
+                continue;
+            }
+            servos[jointIndex] = gangServo(jointIndex, servos[jointIndex]);
+            const leader = servos[jointIndex];
+            if (!leader) {
+                await parkFollower(jointIndex, `the main servo (ID ${SERVO_IDS[jointIndex]}) is missing, so the second motor is kept limp rather than drive the joint on its own`);
+                continue;
+            }
+            const leaderSteps   = await leader.getPosition();
+            const followerSteps = await f.getPosition();
+            if (!(leaderSteps >= 0) || !(followerSteps >= 0)) {
+                await parkFollower(jointIndex, 'could not read both positions to check they are in line');
+                continue;
+            }
+            const leaderAngle   = leader.stepsToAngle(leaderSteps);
+            const followerAngle = f.stepsToAngle(followerSteps);
+            const diff = followerAngle - leaderAngle;
+            if (Math.abs(diff) > FOLLOWER_MAX_MISMATCH_DEG) {
+                // The offset that would make them agree at this pose. A wrong
+                // direction also shows up here, so check at a second angle.
+                const suggested = cfg.offsetSteps + (followerSteps - f.angleToSteps(leaderAngle));
+                await parkFollower(jointIndex, `it reads ${followerAngle.toFixed(1)}° while ID ${SERVO_IDS[jointIndex]} reads ${leaderAngle.toFixed(1)}° ` +
+                    `(${diff.toFixed(1)}° apart). If they are mechanically in line, set ROBOT_ARM_J2_FOLLOWER_OFFSET_STEPS=${suggested} ` +
+                    `and check again at a second angle`);
+                continue;
+            }
+            await unparkFollower(jointIndex);
+        } catch (error) {
+            await parkFollower(jointIndex, `set-up failed (${formatCommandError(error)})`);
+        }
+        rebuildJointConfigsCache();
+    }
+}
+
+/** Reads the follower after its main servo, and parks it if they drift apart. */
+async function pollFollower(jointIndex, leaderStatus) {
+    const f  = followerServos[jointIndex];
+    const st = followerStateFor(jointIndex);
+    try {
+        const fs_ = await f.readQuickStatus();
+        st.status = {
+            angleDegrees: fs_.angleDegrees, load: fs_.load, loadSigned: fs_.loadSigned,
+            temperature: fs_.temperature, voltage: fs_.voltage, torqueEnabled: fs_.torqueEnabled,
+            isMoving: fs_.isMoving, readStale: false, lastGoodAt: Date.now()
+        };
+        // Only compare while both are still: on the move one can lag a little.
+        if (!st.parked && !fs_.isMoving && !leaderStatus.isMoving) {
+            const diff = Math.abs(fs_.angleDegrees - leaderStatus.angleDegrees);
+            st.mismatchCount = diff > FOLLOWER_MAX_MISMATCH_DEG ? st.mismatchCount + 1 : 0;
+            if (st.mismatchCount >= FOLLOWER_MISMATCH_POLLS) {
+                await parkFollower(jointIndex, `it is ${diff.toFixed(1)}° away from ID ${SERVO_IDS[jointIndex]} while both are still`);
+            }
+        }
+    } catch (error) {
+        st.status = { ...(st.status || {}), readStale: true };
+    }
+}
+
+// ===== ST3215 gripper end tool =====
+/** Pings the ST3215 gripper, setting it up the first time it answers. */
+async function detectSt3215Tool() {
+    if (!(ST3215_TOOL_ID > 0)) return false;
+    if (!st3215Tool) {
+        const tool = new RobotArm.ServoController('tool', sharedSerialPort, ST3215_TOOL_ID, SERIAL_BAUDRATE);
+        await tool.open();
+        st3215Tool = tool;
+        refreshDataRoutingControllers();
+    }
+    const alive = await st3215Tool.ping();
+    if (!alive) {
+        if (st3215ToolReady) log(`[TOOL] ST3215 gripper (ID ${ST3215_TOOL_ID}) stopped answering`);
+        st3215ToolReady = false;
+        return false;
+    }
+    if (!st3215ToolReady) {
+        await st3215Tool.setTorqueLimit(GRIPPER_TORQUE_PCT);
+        await st3215Tool.startServo();
+        st3215ToolReady = true;
+        log(`[TOOL] ST3215 gripper found at ID ${ST3215_TOOL_ID} (grip torque ${GRIPPER_TORQUE_PCT}%, closed ${GRIPPER_CLOSED_STEPS} / open ${GRIPPER_OPEN_STEPS} steps)`);
+    }
+    return true;
+}
+
+/** Tool hobby-servo angle 0-180 (0 = closed, 180 = open) to servo steps. */
+function gripperAngleToSteps(angle) {
+    const a = Math.max(0, Math.min(180, Number(angle) || 0));
+    return Math.round(GRIPPER_CLOSED_STEPS + (GRIPPER_OPEN_STEPS - GRIPPER_CLOSED_STEPS) * a / 180);
+}
+
+function gripperStepsToAngle(steps) {
+    const span = GRIPPER_OPEN_STEPS - GRIPPER_CLOSED_STEPS;
+    if (span === 0) return 0;
+    return Math.max(0, Math.min(180, (steps - GRIPPER_CLOSED_STEPS) * 180 / span));
+}
+
+async function moveGripper(angle) {
+    const steps = gripperAngleToSteps(angle);
+    // moveToAngle() works in degrees from the servo's own centre.
+    await st3215Tool.moveToAngle((steps - RobotArm.CENTER_POSITION) / RobotArm.STEPS_PER_DEGREE, GRIPPER_SPEED);
+    return steps;
+}
+
+/** The tool hobby-servo commands, answered by the ST3215 gripper. */
+async function handleSt3215GripperCommand(command, data, reply) {
+    try {
+        switch (command) {
+            case 'toolPing':
+                reply({ type: 'toolPing', ok: await st3215Tool.ping() });
+                return;
+            case 'toolSetServoEnabled':
+                if (data.enabled !== false) await st3215Tool.startServo(); else await st3215Tool.stopServo();
+                reply({ type: 'success', message: `Gripper torque ${data.enabled !== false ? 'on' : 'off'}` });
+                return;
+            case 'toolSetServoPosition': {
+                const position = Number.isFinite(data.position) ? data.position : 0;
+                await st3215Tool.startServo();
+                await moveGripper(position * 180 / 255);
+                reply({ type: 'success', message: `Gripper set to position ${position}` });
+                return;
+            }
+            case 'toolSetServoAngle':
+            case 'toolSetServoEnabledAndAngle': {
+                const angle = Number.isFinite(data.angle) ? data.angle : 0;
+                await st3215Tool.startServo();
+                const steps = await moveGripper(angle);
+                reply({ type: 'success', message: `Gripper set to ${angle}° (servo ${steps} steps)` });
+                return;
+            }
+            case 'toolGetServoState': {
+                const status = await st3215Tool.readQuickStatus();
+                const angle = gripperStepsToAngle(status.position);
+                reply({
+                    type: 'toolServoState', kind: 'st3215', enabled: status.torqueEnabled,
+                    currentAngle: Math.round(angle), currentPosition8bit: Math.round(angle * 255 / 180),
+                    load: status.load, temperature: status.temperature, isMoving: status.isMoving
+                });
+                return;
+            }
+        }
+    } catch (error) {
+        reply({ type: 'error', message: `ST3215 gripper (ID ${ST3215_TOOL_ID}): ${formatCommandError(error)}` });
+    }
+}
+
 // ===== Servo Initialization =====
 async function initializeServos() {
     log('Initializing ST3215 servo controllers...');
@@ -990,15 +1373,27 @@ async function initializeServos() {
 
     log(`Initialized ${servos.filter(s => s !== null).length} of ${JOINT_COUNT} servos`);
 
+    // Second motor on joint 2, if one is fitted (see JOINT_FOLLOWERS)
+    await setupFollowers();
+
     try {
         const tool = new RobotArm.EndToolController(sharedSerialPort, SERIAL_BAUDRATE);
         await tool.open();
         endTool = tool;
         const toolAlive = await endTool.pingTool();
         log(toolAlive ? 'End tool node (ID 64) OK' : 'End tool node did not respond at startup');
+        if (toolAlive) activeToolKind = 'esp32';
     } catch (error) {
         log('End tool init failed: ' + error.message, true);
         endTool = null;
+    }
+    // No ESP32 tool: look for the ST3215 gripper instead (one or the other is fitted)
+    if (activeToolKind !== 'esp32') {
+        try {
+            if (await detectSt3215Tool()) activeToolKind = 'st3215';
+        } catch (error) {
+            log('ST3215 gripper check failed: ' + formatCommandError(error), true);
+        }
     }
 
     refreshDataRoutingControllers();
@@ -1008,8 +1403,10 @@ async function initializeServos() {
 
 async function createAndInitializeServo(jointIndex) {
     const servoId = SERVO_IDS[jointIndex];
-    const servo   = new RobotArm.ServoController(jointIndex + 1, sharedSerialPort, servoId, SERIAL_BAUDRATE);
-    await servo.open();
+    const raw     = new RobotArm.ServoController(jointIndex + 1, sharedSerialPort, servoId, SERIAL_BAUDRATE);
+    await raw.open();
+    // Joint 2 with a second motor: the wrapper repeats every write to it.
+    const servo = gangServo(jointIndex, raw);
     servos[jointIndex] = servo;
     const alive = await servo.ping();
     if (!alive) {
@@ -1081,6 +1478,14 @@ async function rescanServos() {
 
         if (i < JOINT_COUNT - 1) await new Promise(r => setTimeout(r, 100));
     }
+    // Look for joint 2's second motor again: a parked one is re-checked and
+    // put back to work if it is now in line with its main servo.
+    await setupFollowers();
+    for (const key of Object.keys(JOINT_FOLLOWERS)) {
+        const f = followerSnapshot(Number(key));
+        const r = results.find(x => x.joint === Number(key) + 1);
+        if (r) r.follower = { servoId: f.servoId, present: f.present, parked: f.parked, fault: f.fault };
+    }
     return results;
 }
 
@@ -1108,9 +1513,18 @@ async function handleBusCommand(clientId, data) {
     const reply = (payload) => sendResponse(clientId, requestId, payload);
 
     const requireEndTool = () => {
+        if (activeToolKind === 'st3215') {
+            throw new Error(`The fitted end tool is the ST3215 gripper (ID ${ST3215_TOOL_ID}); this command is only for the ESP32 end tool`);
+        }
         if (!endTool) throw new Error('End tool controller is not initialized');
         return endTool;
     };
+
+    // ST3215 gripper fitted instead of the ESP32: it answers the hobby-servo commands.
+    if (activeToolKind === 'st3215' && st3215Tool && ST3215_GRIPPER_COMMANDS[command]) {
+        await handleSt3215GripperCommand(command, data, reply);
+        return;
+    }
 
     switch (command) {
 
@@ -1642,8 +2056,36 @@ async function handleBusCommand(clientId, data) {
             break;
         }
         case 'toolGetIdentity': {
-            try { reply({ type: 'toolIdentity', ...await requireEndTool().getToolIdentity() }); }
-            catch (e) { reply({ type: 'error', message: 'Failed to read tool identity: ' + e.message }); }
+            // The server probes this every few seconds to learn which tool is
+            // fitted. Ask the kind that answered last first, so the usual case
+            // costs one quick reply instead of a timeout from the other.
+            const tryEsp32 = async () => {
+                if (!endTool) return null;
+                try {
+                    const identity = await endTool.getToolIdentity();
+                    return { type: 'toolIdentity', kind: 'esp32', ...identity };
+                } catch (e) { return { error: e }; }
+            };
+            const trySt3215 = async () => {
+                try {
+                    if (!(await detectSt3215Tool())) return null;
+                } catch (e) { return { error: e }; }
+                return { type: 'toolIdentity', kind: 'st3215', id: ST3215_TOOL_ID, protocolVersion: null,
+                         firmwareMajor: null, firmwareMinor: null, toolTypeId: ST3215_TOOL_TYPE };
+            };
+            const order = activeToolKind === 'st3215' ? [trySt3215, tryEsp32] : [tryEsp32, trySt3215];
+            let firstError = null;
+            for (const attempt of order) {
+                const result = await attempt();
+                if (result && result.type === 'toolIdentity') {
+                    activeToolKind = result.kind;
+                    reply(result);
+                    return;
+                }
+                if (result && result.error && !firstError) firstError = result.error;
+            }
+            activeToolKind = null;
+            reply({ type: 'error', message: 'Failed to read tool identity: ' + (firstError ? firstError.message : 'no end tool answered') });
             break;
         }
         case 'toolGetStatus': {

@@ -388,6 +388,16 @@ class RobotArmClient {
             return;
         }
 
+        // Joint 2's second motor was made limp (out of line, not answering,
+        // or its main servo missing) - the joint carries on with one motor.
+        if (data.type === 'jointFollowerFault') {
+            console.warn('Joint follower fault:', data.message);
+            if (typeof showAppMessage === 'function') {
+                showAppMessage('⚠️ ' + (data.message || 'Joint 2 second motor switched off'));
+            }
+            return;
+        }
+
         if (data.type === 'servoWorkerCrashed') {
             console.error('Servo worker crashed (code ' + data.code + ') - server is restarting it');
             if (typeof showAppMessage === 'function') {

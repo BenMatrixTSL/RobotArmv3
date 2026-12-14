@@ -114,6 +114,7 @@
   <link name="tcp_vacuum"/>
   <link name="tcp_servo"/>
   <link name="tcp_pen"/>
+  <link name="tcp_st3215_gripper"/>
 
   <!-- 0 — nothing fitted: the TCP is the mount face itself -->
   <joint name="tool_unassigned" type="fixed">
@@ -152,6 +153,20 @@
     <child link="tcp_pen"/>
     <origin xyz="0 0 -0.155" rpy="0 0 0"/>
     <end_tool id="3" label="Pen" controls="" provisional="true"/>
+  </joint>
+
+  <!-- 4 - gripper driven by an ST3215 servo at bus ID 8 instead of the ESP32
+       board. The ESP32 reports its tool type in register 3; this tool has no
+       such register, so the Pi reports id 4 whenever ID 8 answers and the
+       ESP32 does not (ROBOT_ARM_ST3215_TOOL_TYPE in servoWorker.js).
+       TCP is the midpoint between the closed fingers.
+       NOT MEASURED: 155 mm is a deliberate overestimate (see the pen above).
+       Replace with the measured value and drop the provisional flag. -->
+  <joint name="tool_st3215_gripper" type="fixed">
+    <parent link="tool_link"/>
+    <child link="tcp_st3215_gripper"/>
+    <origin xyz="0 0 -0.155" rpy="0 0 0"/>
+    <end_tool id="4" label="ST3215 gripper" controls="servo" provisional="true"/>
   </joint>
 
 </robot>

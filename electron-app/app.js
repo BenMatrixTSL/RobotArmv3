@@ -1014,6 +1014,7 @@ function generateJointStatusCards() {
                     <div class="joint-angle-line"><span id="joint${i}Angle" class="joint-angle-value">0.0</span>°</div>
                     <div class="status-value compact">Moving: <span id="joint${i}Moving">No</span></div>
                     <div class="status-value compact">Torque: <span id="joint${i}Torque">Off</span></div>
+                    <div class="status-value compact" id="joint${i}FollowerRow" hidden>Motor 2: <span id="joint${i}Follower">-</span></div>
                 </div>
                 <div class="joint-status-details" id="joint${i}Details" hidden>
                     <div class="status-value compact">Position: <span id="joint${i}Position">0</span></div>
@@ -3559,6 +3560,31 @@ function updateJointStatus(joints) {
         const temperatureElement = document.getElementById(`joint${jointNumber}Temperature`);
         if (temperatureElement && joint && typeof joint.temperature === 'number') {
             temperatureElement.textContent = joint.temperature;
+        }
+
+        // Second motor on this joint (joint 2 can have two - see JOINT_FOLLOWERS
+        // in servoWorker.js). Shown only when one is fitted; red when the
+        // server has made it limp, with the reason on hover.
+        const followerRow = document.getElementById(`joint${jointNumber}FollowerRow`);
+        if (followerRow) {
+            const follower = joint && joint.follower;
+            if (!follower || !follower.present) {
+                followerRow.hidden = true;
+            } else {
+                followerRow.hidden = false;
+                const followerElement = document.getElementById(`joint${jointNumber}Follower`);
+                if (follower.parked) {
+                    followerElement.textContent = `ID ${follower.servoId} off (limp)`;
+                    followerElement.style.color = '#e74c3c';
+                    followerRow.title = follower.fault || `The second motor on joint ${jointNumber} is switched off`;
+                } else {
+                    followerElement.textContent = `ID ${follower.servoId}`
+                        + (typeof follower.load === 'number' ? ` · ${follower.load.toFixed(1)}%` : '')
+                        + (typeof follower.temperature === 'number' ? ` · ${follower.temperature}°C` : '');
+                    followerElement.style.color = '';
+                    followerRow.title = `Second motor on joint ${jointNumber}, mirroring the main one: load and temperature`;
+                }
+            }
         }
         
         // Update torque display

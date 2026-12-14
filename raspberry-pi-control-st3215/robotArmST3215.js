@@ -70,6 +70,7 @@ const STS_PROT_TIME         = 0x23;  // Time overload must persist before trippi
 const STS_OVERLOAD_TORQUE   = 0x24;  // Load% threshold that counts as a stall/overload (byte, default 80)
 const STS_MIN_ANGLE_LIMIT   = 0x09;  // Min position limit, raw steps (word, default 0)
 const STS_MAX_ANGLE_LIMIT   = 0x0B;  // Max position limit, raw steps (word, default 4095)
+const STS_TORQUE_LIMIT_L    = 0x30;  // Torque limit in RAM, 0-1000 = 0-100% (word). Set from Max torque at power-up
 const STS_MAX_TORQUE_LIMIT  = 0x10;  // Max torque output, 0-1000 = 0-100% (word, default 1000)
 
 // Position limits
@@ -386,6 +387,18 @@ class ServoController {
         // Never written to the servo, so resetting it to 0 always restores the
         // real (EEPROM) calibration. See servoWorker.js "Trainee zero trims".
         this.zeroTrimSteps = 0;
+        // +1 normally. -1 for a servo mounted facing the other way, such as
+        // the second motor on a two-motor joint: the same joint angle then
+        // means turning the opposite way from the centre.
+        this.direction = 1;
+    }
+
+    /**
+     * Sets which way this servo turns for a positive joint angle.
+     * @param {number} direction - 1 (normal) or -1 (mirrored mounting)
+     */
+    setDirection(direction) {
+        this.direction = direction < 0 ? -1 : 1;
     }
 
     /**
@@ -1232,8 +1245,8 @@ class ServoController {
         if (angleDegrees < MIN_ANGLE) angleDegrees = MIN_ANGLE;
         if (angleDegrees > MAX_ANGLE) angleDegrees = MAX_ANGLE;
         
-        // Convert: steps = center + trim + (angle * steps_per_degree)
-        const steps = Math.round(CENTER_POSITION + this.zeroTrimSteps + (angleDegrees * STEPS_PER_DEGREE));
+        // Convert: steps = center + trim + direction * (angle * steps_per_degree)
+        const steps = Math.round(CENTER_POSITION + this.zeroTrimSteps + this.direction * angleDegrees * STEPS_PER_DEGREE);
         
         // Clamp to valid step range (should be 1024-3072, but add safety check)
         if (steps < MIN_POSITION) return MIN_POSITION;
@@ -1258,8 +1271,8 @@ class ServoController {
         if (steps < MIN_POSITION) steps = MIN_POSITION;
         if (steps > MAX_POSITION) steps = MAX_POSITION;
         
-        // Convert: angle = (steps - center - trim) / steps_per_degree
-        const angle = (steps - CENTER_POSITION - this.zeroTrimSteps) / STEPS_PER_DEGREE;
+        // Convert: angle = direction * (steps - center - trim) / steps_per_degree
+        const angle = this.direction * (steps - CENTER_POSITION - this.zeroTrimSteps) / STEPS_PER_DEGREE;
         
         // Clamp to valid angle range
         if (angle < MIN_ANGLE) return MIN_ANGLE;
@@ -1606,6 +1619,18 @@ class ServoController {
             this.stsLobyte(maxSteps), this.stsHibyte(maxSteps),
         ]); // write 4 bytes in one packet
         await new Promise(r => setTimeout(r, 40));
+    }
+
+    /**
+     * Set the live torque limit (RAM, not EEPROM). 0 makes the servo limp even
+     * with torque enabled - the bus heartbeat re-enables torque on every ID,
+     * so this is the only reliable way to keep one servo from driving. It is
+     * reset to the EEPROM Max torque value at power-up.
+     * @param {number} pct - 0-100 (%)
+     */
+    async setTorqueLimit(pct) {
+        const raw = Math.max(0, Math.min(1000, Math.round(pct * 10)));
+        await this.writeData(STS_TORQUE_LIMIT_L, [this.stsLobyte(raw), this.stsHibyte(raw)]);
     }
 
     /**

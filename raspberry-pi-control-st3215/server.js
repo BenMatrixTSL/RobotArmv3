@@ -566,6 +566,16 @@ function handleWorkerMessage(msg) {
         return;
     }
 
+    // Joint 2's second motor was made limp (out of line, not answering, or its
+    // main servo missing). The joint keeps working on its main servo; tell
+    // every client so the user knows it is running on one motor.
+    if (msg.type === 'jointFollowerFault') {
+        const warning = JSON.stringify({ type: 'jointFollowerFault', joint: msg.joint, servoId: msg.servoId, message: msg.message });
+        connectedClients.forEach((ws) => { if (ws.readyState === WebSocket.OPEN) ws.send(warning); });
+        debugLog('[FOLLOWER] ' + msg.message, true);
+        return;
+    }
+
     if (msg.type === 'workerFault') {
         debugLog('[WORKER FAULT] ' + msg.message, true);
         return;
