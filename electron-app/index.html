@@ -1471,6 +1471,18 @@
                 </div>
             </div>
 
+            <div class="connection-panel" id="calibrationFollowerSection" hidden>
+                <h3>Second Motor: Copy Settings</h3>
+                <p class="info-text">
+                    Both motors drive the same joint, so they should have the same PID, torque and protection
+                    settings - otherwise the stiffer one does most of the work and they fight each other slightly.
+                    This copies every EEPROM setting from 0x07 to 0x27 from <span id="calibrationFollowerLeaderName">the main servo</span>,
+                    mirroring the angle limits because this motor faces the other way. Position Correction, ID,
+                    Baud rate and Phase are left alone. The motor does not move.
+                </p>
+                <button id="copyToFollowerButton" class="btn btn-warning" disabled onclick="copySettingsToFollower()">Copy Settings from Main Servo</button>
+            </div>
+
             <div class="connection-panel" id="calibrationCommissioningSection" hidden>
                 <h3>Commissioning</h3>
                 <p class="info-text">
@@ -1984,7 +1996,7 @@
     
     <!-- Application Scripts - Loaded in order -->
     <!-- Robot Arm Client: Handles WebSocket communication with Raspberry Pi -->
-    <script src="robotArmClient.js?v=20261214"></script>
+    <script src="robotArmClient.js?v=20261214b"></script>
     <!-- G-Code Processor: Parses and executes G-code commands -->
     <script src="gcodeProcessor.js"></script>
     <!-- RAPID Processor: variables, loops and conditionals for the RAPID subset -->
@@ -2002,11 +2014,11 @@
     <script src="stsMemoryTable.js"></script>
     <script src="endToolMemoryTable.js?v=20261109"></script>
     <!-- Calibration Page: reads and displays a servo's full EEPROM against the memory table -->
-    <script src="calibrationPage.js"></script>
+    <script src="calibrationPage.js?v=20261214b"></script>
     <script src="cameraView.js?v=20260616"></script>
     <!-- Main Application: UI logic and event handlers -->
     <script src="tabIcons.js?v=20261111"></script>
-    <script src="app.js?v=20261214"></script>
+    <script src="app.js?v=20261214b"></script>
     <script src="gamepadPage.js?v=20261118"></script>
     <!-- On-Screen Keyboard: touch keyboard for kiosk mode (no system OSK in Chromium kiosk) -->
     <script src="keyboard.js?v=20260930"></script>

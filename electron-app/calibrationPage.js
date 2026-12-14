@@ -30,6 +30,10 @@ const calibrationRawByJoint = {};
 // Value of the "End Tool (ID 64)" option in calibrationJointSelect.
 const CALIBRATION_TOOL_KEY = 'tool';
 
+// A joint's second motor (joint 2's ID 7) is option value 'f' + joint number,
+// added to the dropdown only while the server reports that joint has one.
+const CALIBRATION_FOLLOWER_PREFIX = 'f';
+
 let calibrationWriteModeEnabled = false;
 
 function setCalibrationStatus(message) {
@@ -46,16 +50,67 @@ function setCalibrationStatus(message) {
 function calibrationSelectedTarget() {
     const value = document.getElementById('calibrationJointSelect').value;
     if (value === CALIBRATION_TOOL_KEY) {
-        return { isTool: true, jointNumber: null, key: CALIBRATION_TOOL_KEY, label: 'End Tool' };
+        return { isTool: true, isFollower: false, jointNumber: null, motor: 1, key: CALIBRATION_TOOL_KEY, label: 'End Tool' };
+    }
+    if (value.startsWith(CALIBRATION_FOLLOWER_PREFIX)) {
+        const jointNumber = parseInt(value.slice(CALIBRATION_FOLLOWER_PREFIX.length), 10);
+        const follower = calibrationFollowerInfo(jointNumber);
+        const idText = follower ? ` (ID ${follower.servoId})` : '';
+        return { isTool: false, isFollower: true, jointNumber, motor: 2, key: value, label: `Joint ${jointNumber} motor 2${idText}` };
     }
     const jointNumber = parseInt(value, 10);
-    return { isTool: false, jointNumber, key: jointNumber, label: `Joint ${jointNumber}` };
+    return { isTool: false, isFollower: false, jointNumber, motor: 1, key: jointNumber, label: `Joint ${jointNumber}` };
 }
 
-/** Selected joint number, or null when the end tool is selected. */
+/**
+ * Selected joint number, or null when the end tool or a second motor is
+ * selected - the zero trim and Position Correction controls act on a whole
+ * joint's main servo, so they don't apply to either.
+ */
 function calibrationSelectedJointNumber() {
     const target = calibrationSelectedTarget();
-    return target.isTool ? null : target.jointNumber;
+    return target.isTool || target.isFollower ? null : target.jointNumber;
+}
+
+/** The server's follower info for a joint ({servoId, present, parked, direction, offsetSteps}), or null. */
+function calibrationFollowerInfo(jointNumber) {
+    const configs = (robotArmClient && robotArmClient.jointConfigs) || [];
+    const joint = configs.find(j => j && j.jointNumber === jointNumber);
+    return (joint && joint.follower) || null;
+}
+
+/**
+ * Keeps a "Joint N motor 2" option in the dropdown, straight after Joint N,
+ * for every joint the server says has a second motor - and removes it again
+ * if the server stops reporting one. Called whenever joint configs arrive.
+ */
+function syncCalibrationFollowerOptions() {
+    const select = document.getElementById('calibrationJointSelect');
+    if (!select) return;
+    const configs = (robotArmClient && robotArmClient.jointConfigs) || [];
+    const wanted = new Set();
+    for (const joint of configs) {
+        if (!joint || !joint.follower) continue;
+        const value = CALIBRATION_FOLLOWER_PREFIX + joint.jointNumber;
+        wanted.add(value);
+        const text = `Joint ${joint.jointNumber} motor 2 (ID ${joint.follower.servoId})` +
+            (joint.follower.present ? '' : ' - not answering');
+        let option = select.querySelector(`option[value="${value}"]`);
+        if (!option) {
+            option = document.createElement('option');
+            option.value = value;
+            const after = select.querySelector(`option[value="${joint.jointNumber}"]`);
+            select.insertBefore(option, after ? after.nextSibling : null);
+        }
+        if (option.textContent !== text) option.textContent = text;
+    }
+    for (const option of Array.from(select.options)) {
+        if (option.value.startsWith(CALIBRATION_FOLLOWER_PREFIX) && !wanted.has(option.value)) {
+            if (option.selected) select.value = option.value.slice(CALIBRATION_FOLLOWER_PREFIX.length);
+            option.remove();
+        }
+    }
+    updateCalibrationServoOnlyPanels();
 }
 
 async function readCalibrationTable() {
@@ -65,6 +120,7 @@ async function readCalibrationTable() {
 
 async function readCalibrationForTarget(target) {
     if (target.isTool) await readCalibrationForTool();
+    else if (target.isFollower) await readCalibrationForServo(target);
     else await readCalibrationForJoint(target.jointNumber);
 }
 
@@ -80,13 +136,18 @@ async function readCalibrationForTool() {
 }
 
 async function readCalibrationForJoint(jointNumber) {
+    await readCalibrationForServo({ jointNumber, motor: 1, key: jointNumber, label: `Joint ${jointNumber}` });
+}
+
+/** Reads a servo's raw EEPROM + SRAM into the cache: a joint's main servo or its second motor. */
+async function readCalibrationForServo(target) {
     try {
-        setCalibrationStatus(`Reading Joint ${jointNumber} registers...`);
-        const response = await robotArmClient.readServoEepromRaw(jointNumber);
-        calibrationRawByJoint[jointNumber] = { eeprom: response.eepromBytes, sram: response.sramBytes };
-        setCalibrationStatus(`Joint ${jointNumber} registers read at ${new Date().toLocaleTimeString()}`);
+        setCalibrationStatus(`Reading ${target.label} registers...`);
+        const response = await robotArmClient.readServoEepromRaw(target.jointNumber, target.motor);
+        calibrationRawByJoint[target.key] = { eeprom: response.eepromBytes, sram: response.sramBytes };
+        setCalibrationStatus(`${target.label} registers read at ${new Date().toLocaleTimeString()}`);
     } catch (error) {
-        setCalibrationStatus(`Failed to read Joint ${jointNumber} registers: ${error.message}`);
+        setCalibrationStatus(`Failed to read ${target.label} registers: ${error.message}`);
     }
 }
 
@@ -163,11 +224,18 @@ function renderCalibrationTable() {
  * Correction additionally needs edit mode to be on.
  */
 function updateCalibrationServoOnlyPanels() {
-    const isTool = calibrationSelectedTarget().isTool;
+    const target = calibrationSelectedTarget();
+    const notWholeJoint = target.isTool || target.isFollower;
     const trimSection = document.getElementById('traineeZeroTrimSection');
     const positionCorrectionSection = document.getElementById('calibrationPositionCorrectionSection');
-    if (trimSection) trimSection.hidden = isTool;
-    if (positionCorrectionSection) positionCorrectionSection.hidden = isTool || !calibrationWriteModeEnabled;
+    const followerSection = document.getElementById('calibrationFollowerSection');
+    if (trimSection) trimSection.hidden = notWholeJoint;
+    // Position Correction drives the servo to centre afterwards - on a second
+    // motor that would fight the main servo, so it's not offered there.
+    if (positionCorrectionSection) positionCorrectionSection.hidden = notWholeJoint || !calibrationWriteModeEnabled;
+    if (followerSection) followerSection.hidden = !target.isFollower || !calibrationWriteModeEnabled;
+    const followerLeaderName = document.getElementById('calibrationFollowerLeaderName');
+    if (followerLeaderName && target.isFollower) followerLeaderName.textContent = `Joint ${target.jointNumber}'s main servo`;
 }
 
 /**
@@ -364,7 +432,7 @@ async function writeCalibrationRegister(address) {
         if (target.isTool) {
             await robotArmClient.writeEndToolRegister(address, encodedValue, password);
         } else {
-            await robotArmClient.writeServoEepromRaw(target.jointNumber, address, encodedValue, password);
+            await robotArmClient.writeServoEepromRaw(target.jointNumber, address, encodedValue, password, target.motor);
         }
 
         // The write's own reply already waits for the device's settle time
@@ -673,13 +741,126 @@ async function commissionAllServos() {
  * ~150 registers in one run, so one transient bus hiccup among all of them
  * shouldn't need a whole extra pass over every joint to recover from.
  */
-async function writeCommissioningRegisterWithRetry(joint, address, value, password, attemptsLeft = 2) {
+async function writeCommissioningRegisterWithRetry(joint, address, value, password, attemptsLeft = 2, motor = 1) {
     try {
-        await robotArmClient.writeServoEepromRaw(joint, address, value, password);
+        await robotArmClient.writeServoEepromRaw(joint, address, value, password, motor);
     } catch (error) {
         if (attemptsLeft <= 1) throw error;
         await new Promise(resolve => setTimeout(resolve, 150));
-        await writeCommissioningRegisterWithRetry(joint, address, value, password, attemptsLeft - 1);
+        await writeCommissioningRegisterWithRetry(joint, address, value, password, attemptsLeft - 1, motor);
+    }
+}
+
+// ===== Second motor: copy settings from the joint's main servo =====
+// Both motors drive one shaft, so they should respond the same way: PID,
+// torque, protection and the rest are copied as they are. The angle limits
+// are mirrored (the second motor turns the opposite way) and shifted by the
+// server's alignment offset. Position Correction stays per-servo, and ID,
+// Baud rate and Phase are never written from this page.
+const FOLLOWER_COPY_SKIP_ADDRESSES = new Set([0x1F]);
+
+/** The second motor's min/max angle limit for the main servo's limits. */
+function followerAngleLimitsFrom(leaderMin, leaderMax, follower) {
+    // 0/0 is the servo's no-limit (wheel) setting, and 0/4095 is the full
+    // circle: both mean the same thing whichever way the motor faces.
+    if ((leaderMin === 0 && leaderMax === 0) || (leaderMin <= 0 && leaderMax >= 4095)) {
+        return { min: leaderMin, max: leaderMax };
+    }
+    const offset = Number(follower.offsetSteps) || 0;
+    let min, max;
+    if (follower.direction === 1) {
+        min = leaderMin + offset;
+        max = leaderMax + offset;
+    } else {
+        // Follower raw = 2048 + offset - (leader raw - 2048).
+        min = 4096 + offset - leaderMax;
+        max = 4096 + offset - leaderMin;
+    }
+    return { min: Math.max(0, Math.min(4094, min)), max: Math.max(1, Math.min(4095, max)) };
+}
+
+async function copySettingsToFollower() {
+    const target = calibrationSelectedTarget();
+    if (!target.isFollower) return;
+    const follower = calibrationFollowerInfo(target.jointNumber);
+    if (!follower || !follower.present) {
+        showAppMessage(`${target.label} is not answering on the bus.`);
+        return;
+    }
+    const password = document.getElementById('calibrationWritePassword').value;
+    if (!password) {
+        showAppMessage('Enter the control-lock password to enable editing.');
+        return;
+    }
+
+    const button = document.getElementById('copyToFollowerButton');
+    if (button) button.disabled = true;
+    try {
+        setCalibrationStatus(`Reading Joint ${target.jointNumber} and ${target.label}...`);
+        const leader = await robotArmClient.readServoEepromRaw(target.jointNumber, 1);
+        const current = await robotArmClient.readServoEepromRaw(target.jointNumber, 2);
+        const lb = leader.eepromBytes, fb = current.eepromBytes;
+
+        const limits = followerAngleLimitsFrom(
+            rawValueAtAddress(lb, COMMISSIONING_MIN_ANGLE_ADDRESS, 2),
+            rawValueAtAddress(lb, COMMISSIONING_MAX_ANGLE_ADDRESS, 2),
+            follower);
+
+        const writes = STS_EEPROM_REGISTERS
+            .filter(reg => reg.address >= COMMISSIONING_MIN_ADDRESS && reg.address <= COMMISSIONING_MAX_ADDRESS)
+            .filter(reg => reg.access === 'read&write')
+            .filter(reg => !STS_WRITE_BLOCKED_ADDRESSES.has(reg.address) && !FOLLOWER_COPY_SKIP_ADDRESSES.has(reg.address))
+            .map(reg => {
+                let value = rawValueAtAddress(lb, reg.address, reg.bytes);
+                if (reg.address === COMMISSIONING_MIN_ANGLE_ADDRESS) value = limits.min;
+                if (reg.address === COMMISSIONING_MAX_ANGLE_ADDRESS) value = limits.max;
+                return { address: reg.address, bytes: reg.bytes, name: reg.name, value, old: rawValueAtAddress(fb, reg.address, reg.bytes) };
+            })
+            .filter(w => w.value !== w.old);
+
+        if (writes.length === 0) {
+            setCalibrationStatus(`${target.label} already matches Joint ${target.jointNumber}'s main servo - nothing to write.`);
+            return;
+        }
+
+        // A new min above the old max (or the reverse) is briefly invalid, so
+        // order the two limit writes to keep min <= max at every step.
+        const oldMax = rawValueAtAddress(fb, COMMISSIONING_MAX_ANGLE_ADDRESS, 2);
+        if (limits.min > oldMax) {
+            const i = writes.findIndex(w => w.address === COMMISSIONING_MIN_ANGLE_ADDRESS);
+            const j = writes.findIndex(w => w.address === COMMISSIONING_MAX_ANGLE_ADDRESS);
+            if (i >= 0 && j >= 0) [writes[i], writes[j]] = [writes[j], writes[i]];
+        }
+
+        const list = writes.map(w => `${w.name}: ${w.old} -> ${w.value}`).join('\n');
+        const confirmed = await showConfirm(
+            `Copy Joint ${target.jointNumber}'s servo settings to ${target.label}?\n\n${list}\n\n` +
+            `Angle limits are mirrored for the opposite-facing motor. Position Correction, ID, Baud rate ` +
+            `and Phase are left alone. This writes to the second motor's EEPROM now.`
+        );
+        if (!confirmed) return;
+
+        const failures = [];
+        let written = 0;
+        for (const w of writes) {
+            setCalibrationStatus(`${target.label}: writing ${w.name} = ${w.value}...`);
+            try {
+                await writeCommissioningRegisterWithRetry(target.jointNumber, w.address, w.value, password, 2, target.motor);
+                written++;
+            } catch (error) {
+                failures.push(`${w.name}: ${error.message}`);
+            }
+        }
+
+        await readCalibrationForServo(target);
+        renderCalibrationTable();
+        setCalibrationStatus(failures.length === 0
+            ? `Copied ${written} setting(s) from Joint ${target.jointNumber} to ${target.label} at ${new Date().toLocaleTimeString()}.`
+            : `Copied ${written} setting(s); ${failures.length} failed (press Copy again to retry): ${failures.join('; ')}`);
+    } catch (error) {
+        setCalibrationStatus(`Could not copy settings to ${target.label}: ${error.message}`);
+    } finally {
+        if (button) button.disabled = false;
     }
 }
 
@@ -694,6 +875,7 @@ async function writeCommissioningRegisterWithRetry(joint, address, value, passwo
  * a trim left behind by one class doesn't silently affect the next.
  */
 function renderTraineeZeroTrims() {
+    syncCalibrationFollowerOptions();
     const summary = document.getElementById('zeroTrimSummary');
     if (!summary) return;
     const configs = (robotArmClient && robotArmClient.jointConfigs) || [];

@@ -731,11 +731,12 @@ class RobotArmClient {
      * STS3215 memory table happens client-side (see stsMemoryTable.js).
      * Resolves to { joint, eepromBytes, sramBytes }.
      * @param {number} jointNumber
+     * @param {number} [motor=1] - 2 for the joint's second motor (joint 2's ID 7)
      */
-    readServoEepromRaw(jointNumber) {
-        return this.sendRequest('readServoEepromRaw', {
-            joint: jointNumber
-        });
+    readServoEepromRaw(jointNumber, motor = 1) {
+        const payload = { joint: jointNumber };
+        if (motor === 2) payload.motor = 2;
+        return this.sendRequest('readServoEepromRaw', payload);
     }
 
     /**
@@ -770,14 +771,12 @@ class RobotArmClient {
      * @param {number} address - decimal EEPROM address
      * @param {number} rawValue - raw register value (already scaled, not the decoded/meaningful value)
      * @param {string} password
+     * @param {number} [motor=1] - 2 for the joint's second motor (joint 2's ID 7)
      */
-    writeServoEepromRaw(jointNumber, address, rawValue, password) {
-        return this.sendRequest('writeServoEepromRaw', {
-            joint: jointNumber,
-            address,
-            rawValue,
-            password
-        });
+    writeServoEepromRaw(jointNumber, address, rawValue, password, motor = 1) {
+        const payload = { joint: jointNumber, address, rawValue, password };
+        if (motor === 2) payload.motor = 2;
+        return this.sendRequest('writeServoEepromRaw', payload);
     }
 
     /**

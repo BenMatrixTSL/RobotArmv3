@@ -3221,7 +3221,7 @@ function updateTakeControlButtonState() {
 
     // Commissioning writes/reads are bus commands like moves - they need this
     // app to hold arm control, same requirement as the buttons above.
-    const commissionButtonIds = ['commissionAllButton', 'calibrationReadButton', 'posCorrectionUpButton', 'posCorrectionDownButton',
+    const commissionButtonIds = ['commissionAllButton', 'calibrationReadButton', 'posCorrectionUpButton', 'posCorrectionDownButton', 'copyToFollowerButton',
         'zeroTrimSetButton', 'zeroTrimResetButton', 'zeroTrimResetAllButton'];
     const commissionEnabled = robotArmClient.isConnected && robotArmClient.hasArmControl;
     for (const id of commissionButtonIds) {

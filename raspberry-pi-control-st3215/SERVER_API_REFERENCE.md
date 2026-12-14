@@ -162,7 +162,7 @@ Settings (environment variables of the server service, read by `servoWorker.js`)
 
 ## 7a. Joint 2 second motor (ID 7)
 
-Joint 2 can be driven by two ST3215s, one each side. The second (the "follower", ID 7) is not a joint of its own: every write for joint 2 (move, linear-path waypoint, torque on/off, speed, acceleration, trainee trim) goes to ID 2 and is then repeated to ID 7. It is mounted mirrored, so it turns the opposite way for the same joint angle. Reads (status, EEPROM, the Calibration page) stay with ID 2.
+Joint 2 can be driven by two ST3215s, one each side. The second (the "follower", ID 7) is not a joint of its own: every write for joint 2 (move, linear-path waypoint, torque on/off, speed, acceleration, trainee trim) goes to ID 2 and is then repeated to ID 7. It is mounted mirrored, so it turns the opposite way for the same joint angle. Reads (status, EEPROM) stay with ID 2; the Calibration page reaches ID 7 itself by adding `motor: 2` (see below).
 
 The two motors must never fight, so the follower is **parked** (made limp by setting its RAM torque limit to 0; switching its torque off is not enough, as the bus heartbeat turns torque back on for every ID) when:
 
@@ -176,7 +176,7 @@ Joint 2 then keeps working on ID 2 alone. `rescanServos` checks the follower aga
 | Where | What |
 |---|---|
 | `status` → `joints[1].follower` | `{servoId, present, parked, fault, angleDegrees, load, loadSigned, temperature, voltage, torqueEnabled, isMoving, readStale, lastGoodAt}` |
-| `jointConfigs` → `joints[1].follower` | `{servoId, present, parked, fault}` |
+| `jointConfigs` → `joints[1].follower` | `{servoId, present, parked, fault, direction, offsetSteps}` |
 | `rescanServos` reply → joint 2 entry | `follower: {servoId, present, parked, fault}` |
 | Broadcast `jointFollowerFault` | `{type, joint, servoId, message}` when the follower is parked; the app shows the message |
 
@@ -187,6 +187,8 @@ Joint 2 then keeps working on ID 2 alone. `rescanServos` checks the follower aga
 | `ROBOT_ARM_J2_FOLLOWER_OFFSET_STEPS` | `0` | Steps added to the follower so both motors agree on 0° |
 
 With no servo at ID 7 nothing changes: joint 2 runs on ID 2 as before.
+
+**Calibration page.** `readServoEepromRaw` and `writeServoEepromRaw` take an optional `motor: 2` to read or write ID 7's registers instead of ID 2's (`{joint: 2, motor: 2, ...}`). Writing address 42 (goal position) to the second motor is refused, as driving it on its own would make it fight ID 2. The page lists "Joint 2 motor 2 (ID 7)" in its dropdown while the server reports the follower, and offers **Copy Settings from Main Servo**: every writable EEPROM register from 0x07 to 0x27 is copied from ID 2, with the angle limits mirrored (`min = 4096 + offset − max₂`, `max = 4096 + offset − min₂`). Position Correction, ID, Baud rate and Phase are not copied.
 
 ### Calibration page raw register access
 

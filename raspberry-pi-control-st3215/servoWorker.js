@@ -450,7 +450,10 @@ function rebuildJointConfigsCache() {
             : { jointNumber: i + 1, servoId: SERVO_IDS[i], available: false, zeroTrimDegrees });
         if (JOINT_FOLLOWERS[i]) {
             const f = followerSnapshot(i);
-            joints[i].follower = { servoId: f.servoId, present: f.present, parked: f.parked, fault: f.fault };
+            joints[i].follower = {
+                servoId: f.servoId, present: f.present, parked: f.parked, fault: f.fault,
+                direction: JOINT_FOLLOWERS[i].direction, offsetSteps: JOINT_FOLLOWERS[i].offsetSteps
+            };
         }
     }
     cachedJointConfigs = { count: discovered, total: JOINT_COUNT, joints };
@@ -1015,6 +1018,27 @@ async function runImmediateCommand(msg, moreMovesQueued) {
 }
 
 // ===== Joint 2 second motor (follower) =====
+/**
+ * Which servo a Calibration page read/write is for: the joint's main servo,
+ * or (data.motor === 2) that joint's second motor. Returns {sv, label} or
+ * {error}. The second motor is the raw controller, not the ganged proxy, so
+ * a register write never reaches the main servo by accident.
+ */
+function calibrationServoFor(data) {
+    const idx = data.joint - 1;
+    if (!Number.isInteger(idx) || idx < 0 || idx >= servos.length) return { error: `Invalid joint number: ${data.joint}` };
+    if (data.motor === 2) {
+        const cfg = JOINT_FOLLOWERS[idx];
+        if (!cfg) return { error: `Joint ${data.joint} has no second motor configured` };
+        const f = followerServos[idx];
+        if (!f) return { error: `Joint ${data.joint} second motor (ID ${cfg.id}) is not answering` };
+        return { sv: f, label: `joint ${data.joint} motor 2 (ID ${cfg.id})`, isFollower: true };
+    }
+    const sv = servos[idx];
+    if (!sv) return { error: `Servo ${data.joint} is not available` };
+    return { sv, label: `joint ${data.joint}`, isFollower: false };
+}
+
 function followerStateFor(jointIndex) {
     if (!followerState[jointIndex]) {
         followerState[jointIndex] = { parked: true, fault: null, status: null, mismatchCount: 0 };
@@ -1885,16 +1909,15 @@ async function handleBusCommand(clientId, data) {
             // against the STS3215 memory table client-side, not the small
             // known-field subset readServoEeprom() above returns. Two separate
             // reads since the ranges aren't contiguous on the servo's own map.
-            const idx = data.joint - 1;
-            if (idx < 0 || idx >= servos.length) { reply({ type: 'error', message: `Invalid joint number: ${data.joint}` }); return; }
-            const sv = servos[idx];
-            if (!sv) { reply({ type: 'error', message: `Servo ${data.joint} is not available` }); return; }
+            const target = calibrationServoFor(data);
+            if (target.error) { reply({ type: 'error', message: target.error }); return; }
+            const sv = target.sv;
             try {
                 const eepromBytes = await sv.readData(0, 40);  // addresses 0x00-0x27
                 const sramBytes   = await sv.readData(40, 31); // addresses 0x28-0x45 (live/runtime state)
-                reply({ type: 'servoEepromRaw', joint: data.joint, eepromBytes: Array.from(eepromBytes), sramBytes: Array.from(sramBytes) });
+                reply({ type: 'servoEepromRaw', joint: data.joint, motor: target.isFollower ? 2 : 1, eepromBytes: Array.from(eepromBytes), sramBytes: Array.from(sramBytes) });
             } catch (error) {
-                reply({ type: 'error', message: `Failed to read servo ${data.joint} registers: ${error.message}` });
+                reply({ type: 'error', message: `Failed to read ${target.label} registers: ${error.message}` });
             }
             break;
         }
@@ -1904,15 +1927,20 @@ async function handleBusCommand(clientId, data) {
             // password itself is checked in server.js before this ever reaches
             // the worker; here we only validate the address/range, since those
             // are hardware-safety concerns rather than an authorization concern.
-            const idx = data.joint - 1;
-            if (idx < 0 || idx >= servos.length) { reply({ type: 'error', message: `Invalid joint number: ${data.joint}` }); return; }
-            const sv = servos[idx];
-            if (!sv) { reply({ type: 'error', message: `Servo ${data.joint} is not available` }); return; }
+            const target = calibrationServoFor(data);
+            if (target.error) { reply({ type: 'error', message: target.error }); return; }
+            const sv = target.sv;
 
             const address = data.address;
             const range = EEPROM_WRITE_RANGES[address];
             if (EEPROM_WRITE_BLOCKED_ADDRESSES.has(address) || !range) {
                 reply({ type: 'error', message: `Address 0x${Number(address || 0).toString(16)} is not writable from the Calibration page` });
+                return;
+            }
+            // Driving the second motor to a goal on its own would make it
+            // fight the main servo on the same shaft.
+            if (target.isFollower && address === 42) {
+                reply({ type: 'error', message: `The second motor can't be sent to a position on its own - it would fight ID ${SERVO_IDS[data.joint - 1]}` });
                 return;
             }
             const rawValue = data.rawValue;
@@ -1933,8 +1961,8 @@ async function handleBusCommand(clientId, data) {
                 // took effect, so it needs the EEPROM write to have fully committed
                 // first, not just enough time for the next unrelated bus command.
                 await new Promise(r => setTimeout(r, 100));
-                log(`[CALIBRATION] J${data.joint} wrote raw EEPROM address 0x${address.toString(16)} = ${rawValue}`);
-                reply({ type: 'success', message: `Wrote ${rawValue} to address 0x${address.toString(16)} on joint ${data.joint}` });
+                log(`[CALIBRATION] ${target.label} wrote raw EEPROM address 0x${address.toString(16)} = ${rawValue}`);
+                reply({ type: 'success', message: `Wrote ${rawValue} to address 0x${address.toString(16)} on ${target.label}` });
             } catch (error) {
                 reply({ type: 'error', message: `Failed to write EEPROM: ${error.message}` });
             }
