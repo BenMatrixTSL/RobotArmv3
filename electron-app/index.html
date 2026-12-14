@@ -1459,6 +1459,7 @@
                     <strong>This physically moves the joint</strong> - make sure it's clear to travel before
                     pressing Up or Down.
                 </p>
+                <p class="info-text" id="posCorrectionPairNote" hidden></p>
                 <p class="info-text">
                     Steps are 1/4096th of a full turn (0.088&deg; each) - roughly:
                     0.5&deg; &asymp; 6 steps, 1&deg; &asymp; 11 steps, 5&deg; &asymp; 57 steps, 10&deg; &asymp; 114 steps.
@@ -2008,7 +2009,7 @@
     
     <!-- Application Scripts - Loaded in order -->
     <!-- Robot Arm Client: Handles WebSocket communication with Raspberry Pi -->
-    <script src="robotArmClient.js?v=20261214c"></script>
+    <script src="robotArmClient.js?v=20261214d"></script>
     <!-- G-Code Processor: Parses and executes G-code commands -->
     <script src="gcodeProcessor.js"></script>
     <!-- RAPID Processor: variables, loops and conditionals for the RAPID subset -->
@@ -2026,7 +2027,7 @@
     <script src="stsMemoryTable.js"></script>
     <script src="endToolMemoryTable.js?v=20261109"></script>
     <!-- Calibration Page: reads and displays a servo's full EEPROM against the memory table -->
-    <script src="calibrationPage.js?v=20261214c"></script>
+    <script src="calibrationPage.js?v=20261214d"></script>
     <script src="cameraView.js?v=20260616"></script>
     <!-- Main Application: UI logic and event handlers -->
     <script src="tabIcons.js?v=20261111"></script>

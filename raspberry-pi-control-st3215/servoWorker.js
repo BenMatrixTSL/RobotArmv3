@@ -1978,6 +1978,108 @@ async function handleBusCommand(clientId, data) {
             break;
         }
 
+        case 'nudgePositionCorrection': {
+            // Calibration page zero nudge (EEPROM 0x1F, Position Correction).
+            //  - Main servo: its correction moves by `steps`, then it goes to
+            //    its centre (2048) so the new zero shows on the joint. If the
+            //    joint has a second motor, that one's correction moves the
+            //    mirrored amount so both keep the same zero; it is limp while
+            //    the main servo moves, then rejoins once both are still.
+            //  - Second motor: only its correction changes, while it is limp,
+            //    to line it up with the main servo; then it rejoins if it is
+            //    within the alignment limit.
+            const target = calibrationServoFor(data);
+            if (target.error) { reply({ type: 'error', message: target.error }); return; }
+            const steps = Math.round(Number(data.steps));
+            if (!Number.isFinite(steps) || steps === 0 || Math.abs(steps) > 2047) {
+                reply({ type: 'error', message: 'steps must be a whole number from -2047 to 2047, not 0' });
+                return;
+            }
+            const idx = data.joint - 1;
+            const cfg = JOINT_FOLLOWERS[idx];
+            const f   = cfg ? followerServos[idx] : null;
+            const leader = servos[idx];
+            const word = b => (b[0] || 0) | ((b[1] || 0) << 8);
+            const decode = raw => (raw & 0x800) ? -(raw & 0x7FF) : (raw & 0x7FF);
+            const encode = v => v < 0 ? (0x800 | (-v & 0x7FF)) : (v & 0x7FF);
+            const readCorr = async sv => decode(word(await sv.readData(31, 2)));
+            const writeCorr = async (sv, v) => {
+                await sv.writeData(0x37, [0]); // unlock EEPROM
+                await new Promise(r => setTimeout(r, 25));
+                await sv.writeData(31, [encode(v) & 0xFF, (encode(v) >> 8) & 0xFF]);
+                await new Promise(r => setTimeout(r, 100));
+            };
+            const clamp = v => Math.max(-2047, Math.min(2047, v));
+            // Limp without the "switched off" warning: this is on purpose.
+            const holdFollowerLimp = async () => {
+                const st = followerStateFor(idx);
+                st.parked = true;
+                st.fault = 'being calibrated';
+                st.mismatchCount = 0;
+                await f.setTorqueLimit(0);
+                rebuildJointConfigsCache();
+            };
+            const pairNote = () => {
+                const fs_ = followerSnapshot(idx);
+                return fs_.parked
+                    ? ` The second motor (ID ${cfg.id}) is limp: ${fs_.fault || 'not in line yet'}`
+                    : ` Both motors of joint ${data.joint} are in line and driving together.`;
+            };
+            try {
+                if (target.isFollower) {
+                    if (!leader) throw new Error(`ID ${SERVO_IDS[idx]} is not available to line up with`);
+                    await holdFollowerLimp();
+                    const before = await readCorr(f);
+                    const after = clamp(before + steps);
+                    await writeCorr(f, after);
+                    await setupFollowers();
+                    const now = await readCorr(f);
+                    log(`[CALIBRATION] ${target.label} Position Correction ${before} -> ${now}`);
+                    reply({ type: 'success', positionCorrection: now,
+                        message: `${target.label}: Position Correction ${before} -> ${now} steps.${pairNote()}` });
+                    return;
+                }
+
+                const paired = !!(cfg && f);
+                if (paired) await holdFollowerLimp();
+                const before = await readCorr(leader);
+                const after = clamp(before + steps);
+                await writeCorr(leader, after);
+                let fNote = '';
+                if (paired) {
+                    const fBefore = await readCorr(f);
+                    const fAfter = clamp(fBefore + cfg.direction * (after - before));
+                    await writeCorr(f, fAfter);
+                    fNote = ` ID ${cfg.id} ${fBefore} -> ${fAfter} to match.`;
+                }
+                // Same as before: show the new zero by sending the servo to centre.
+                await leader.writeData(42, [2048 & 0xFF, 2048 >> 8]);
+                if (paired) {
+                    const until = Date.now() + 5000;
+                    await new Promise(r => setTimeout(r, 150));
+                    while (Date.now() < until) {
+                        let moving = true;
+                        try { moving = (await leader.readQuickStatus()).isMoving; } catch (_) {}
+                        if (!moving) break;
+                        await new Promise(r => setTimeout(r, 100));
+                    }
+                    await setupFollowers();
+                }
+                const now = await readCorr(leader);
+                log(`[CALIBRATION] ${target.label} Position Correction ${before} -> ${now}${fNote}`);
+                reply({ type: 'success', positionCorrection: now,
+                    message: `${target.label}: Position Correction ${before} -> ${now} steps, moved to centre.${fNote}${paired ? pairNote() : ''}` });
+            } catch (error) {
+                if (cfg && f && followerStateFor(idx).parked) {
+                    // Leave the second motor limp until a rescan checks it again.
+                    followerStateFor(idx).fault = `calibration nudge failed (${error.message}) - press Rescan servos`;
+                    rebuildJointConfigsCache();
+                }
+                reply({ type: 'error', message: `Failed to nudge ${target.label}: ${error.message}` });
+            }
+            break;
+        }
+
         case 'setServoCentreHere': {
             // Calibration page "Set current position as 0°": the servo's own
             // centre calibration (128 to the torque switch) makes where it is

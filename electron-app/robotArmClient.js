@@ -780,6 +780,22 @@ class RobotArmClient {
     }
 
     /**
+     * Nudges a servo's zero (EEPROM Position Correction) by `steps`. The main
+     * servo then moves to centre; on a joint with a second motor that motor's
+     * zero follows the same amount. With motor 2, only the second motor's
+     * zero changes, while it is limp. Requires the control password.
+     * @param {number} jointNumber
+     * @param {number} steps - -2047..2047, not 0
+     * @param {string} password
+     * @param {number} [motor=1]
+     */
+    nudgePositionCorrection(jointNumber, steps, password, motor = 1) {
+        const payload = { joint: jointNumber, steps, password };
+        if (motor === 2) payload.motor = 2;
+        return this.sendRequest('nudgePositionCorrection', payload);
+    }
+
+    /**
      * Makes a servo's current position read as 0° (step 2048) using the
      * servo's own centre calibration, and moves its goal to match so it
      * doesn't jump. Requires the control password.

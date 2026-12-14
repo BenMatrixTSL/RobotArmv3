@@ -230,9 +230,21 @@ function updateCalibrationServoOnlyPanels() {
     const positionCorrectionSection = document.getElementById('calibrationPositionCorrectionSection');
     const followerSection = document.getElementById('calibrationFollowerSection');
     if (trimSection) trimSection.hidden = notWholeJoint;
-    // Position Correction drives the servo to centre afterwards - on a second
-    // motor that would fight the main servo, so it's not offered there.
-    if (positionCorrectionSection) positionCorrectionSection.hidden = notWholeJoint || !calibrationWriteModeEnabled;
+    // The nudge works on a second motor too: the server keeps it limp while
+    // its zero changes, rather than sending it to centre on its own.
+    if (positionCorrectionSection) positionCorrectionSection.hidden = target.isTool || !calibrationWriteModeEnabled;
+    const nudgeNote = document.getElementById('posCorrectionPairNote');
+    if (nudgeNote) {
+        const follower = target.isTool ? null : calibrationFollowerInfo(target.jointNumber);
+        nudgeNote.textContent = target.isFollower
+            ? `Second motor: it is held limp while its zero is nudged (it does not move), then rejoins Joint ${target.jointNumber} ` +
+              `once it is within 4° of the main servo. Use this to line it up with the main servo.`
+            : follower
+                ? `Joint ${target.jointNumber} has a second motor (ID ${follower.servoId}): its zero is nudged by the same amount so both ` +
+                  `stay in line. It is limp while the joint moves to centre, then rejoins.`
+                : '';
+        nudgeNote.hidden = !nudgeNote.textContent;
+    }
     if (followerSection) followerSection.hidden = !target.isFollower || !calibrationWriteModeEnabled;
     const centreSection = document.getElementById('calibrationCentreHereSection');
     if (centreSection) centreSection.hidden = target.isTool || !calibrationWriteModeEnabled;
@@ -250,8 +262,8 @@ function updateCalibrationServoOnlyPanels() {
 function renderPositionCorrectionDisplay() {
     const valueEl = document.getElementById('posCorrectionValue');
     if (!valueEl) return;
-    const jointNumber = calibrationSelectedJointNumber();
-    const cached = jointNumber === null ? null : calibrationRawByJoint[jointNumber];
+    const target = calibrationSelectedTarget();
+    const cached = target.isTool ? null : calibrationRawByJoint[target.key];
     if (!cached) {
         valueEl.textContent = 'Position Correction: - ';
         return;
@@ -482,9 +494,9 @@ const STS_TARGET_LOCATION_RECENTER_VALUE = 2048;
  * main EEPROM table only ever show what's genuinely on the hardware.
  */
 async function adjustPositionCorrection(direction) {
-    const jointNumber = calibrationSelectedJointNumber();
-    if (jointNumber === null) {
-        showAppMessage('Position Correction only applies to a servo joint - select a joint first.');
+    const target = calibrationSelectedTarget();
+    if (target.isTool) {
+        showAppMessage('Position Correction only applies to a servo - select a joint first.');
         return;
     }
     const password = document.getElementById('calibrationWritePassword').value;
@@ -493,55 +505,23 @@ async function adjustPositionCorrection(direction) {
         return;
     }
 
-    if (!calibrationRawByJoint[jointNumber]) {
-        await readCalibrationForJoint(jointNumber);
-    }
-    const cached = calibrationRawByJoint[jointNumber];
-    if (!cached) {
-        setCalibrationStatus(`Couldn't read Joint ${jointNumber}'s current Position Correction.`);
-        return;
-    }
-
     const stepInput = document.getElementById('posCorrectionStep');
-    const step = Math.max(1, parseInt(stepInput.value, 10) || 1);
-    const currentValue = decodeSignedStepNumeric(rawValueAtAddress(cached.eeprom, STS_POSITION_CORRECTION_ADDRESS, 2));
-    const newValue = Math.max(-2047, Math.min(2047, currentValue + direction * step));
-    const newRaw = encodeSignedStep(newValue);
+    const step = Math.max(1, Math.min(2047, parseInt(stepInput.value, 10) || 1));
 
     const upButton = document.getElementById('posCorrectionUpButton');
     const downButton = document.getElementById('posCorrectionDownButton');
     if (upButton) upButton.disabled = true;
     if (downButton) downButton.disabled = true;
     try {
-        setCalibrationStatus(`Joint ${jointNumber}: writing Position Correction = ${newValue} step...`);
-        await robotArmClient.writeServoEepromRaw(jointNumber, STS_POSITION_CORRECTION_ADDRESS, newRaw, password);
-
-        setCalibrationStatus(`Joint ${jointNumber}: moving to center (Target Location = 2048)...`);
-        await robotArmClient.writeServoEepromRaw(jointNumber, STS_TARGET_LOCATION_ADDRESS, STS_TARGET_LOCATION_RECENTER_VALUE, password);
-
-        // Both writes' own replies already wait for their bus-write settle
-        // time, but that move is still ongoing SRAM/bus traffic - give it a
-        // moment before reading back, rather than racing it, and then
-        // actually check the read-back matches what was written instead of
-        // just assuming it did (readCalibrationForJoint swallows its own
-        // read errors, so a failed read would otherwise look identical to
-        // a successful one here).
-        await new Promise(resolve => setTimeout(resolve, 200));
-
-        setCalibrationStatus(`Joint ${jointNumber}: verifying Position Correction...`);
-        await readCalibrationForJoint(jointNumber);
+        setCalibrationStatus(`${target.label}: nudging Position Correction by ${direction * step} step...`);
+        // One server command does the EEPROM write, the move to centre (main
+        // servo only) and, on joint 2, keeps its second motor in step.
+        const result = await robotArmClient.nudgePositionCorrection(target.jointNumber, direction * step, password, target.motor);
+        await readCalibrationForTarget(target);
         renderCalibrationTable();
-
-        const confirmedCache = calibrationRawByJoint[jointNumber];
-        const confirmedRaw = confirmedCache ? rawValueAtAddress(confirmedCache.eeprom, STS_POSITION_CORRECTION_ADDRESS, 2) : null;
-        if (confirmedCache && confirmedRaw === newRaw) {
-            setCalibrationStatus(`Joint ${jointNumber}: Position Correction confirmed at ${newValue} step, moved to center (2048).`);
-        } else {
-            const actual = confirmedCache ? `${decodeSignedStepNumeric(confirmedRaw)} step` : '(read failed)';
-            setCalibrationStatus(`Wrote Position Correction ${newValue} step but the read-back shows ${actual} - the write may not have taken effect. Try again or check the servo connection.`);
-        }
+        setCalibrationStatus(result && result.message ? result.message : `${target.label}: Position Correction nudged.`);
     } catch (error) {
-        setCalibrationStatus(`Failed to adjust Joint ${jointNumber}'s Position Correction: ${error.message}`);
+        setCalibrationStatus(`Failed to adjust ${target.label}'s Position Correction: ${error.message}`);
     } finally {
         if (upButton) upButton.disabled = false;
         if (downButton) downButton.disabled = false;

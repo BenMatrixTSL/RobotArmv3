@@ -70,7 +70,7 @@ const BUS_WRITE_COMMANDS = {
     setServo: true, setServoAngle: true, setSpeed: true, setSpeedAll: true,
     setTorqueAll: true, setAcceleration: true, rescanServos: true,
     readServoEeprom: true, readServoEepromRaw: true, writeServoEeprom: true, writeServoEepromRaw: true,
-    setServoCentreHere: true,
+    setServoCentreHere: true, nudgePositionCorrection: true,
     // Calibration page's raw register access to the ESP32 end tool (ID 64)
     readEndToolRegisters: true, writeEndToolRegister: true,
     // Trainee zero trims: control session only, deliberately no password -
@@ -86,7 +86,7 @@ const BUS_WRITE_COMMANDS = {
 // Bus commands that write servo EEPROM: these also need the control password.
 // writeEndToolRegister sits behind the same gate: the Calibration page's one
 // "Enable Editing" password covers the end tool's registers too.
-const EEPROM_WRITE_COMMANDS = { writeServoEeprom: true, writeServoEepromRaw: true, writeEndToolRegister: true, setServoCentreHere: true };
+const EEPROM_WRITE_COMMANDS = { writeServoEeprom: true, writeServoEepromRaw: true, writeEndToolRegister: true, setServoCentreHere: true, nudgePositionCorrection: true };
 
 // Moves/stops bypass the write queue and run on the bus immediately.
 // moveJointsBatch: every joint's goal in one bus slot (Gamepad page streaming,
