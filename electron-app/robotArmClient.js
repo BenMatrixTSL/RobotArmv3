@@ -780,6 +780,20 @@ class RobotArmClient {
     }
 
     /**
+     * Makes a servo's current position read as 0° (step 2048) using the
+     * servo's own centre calibration, and moves its goal to match so it
+     * doesn't jump. Requires the control password.
+     * @param {number} jointNumber
+     * @param {string} password
+     * @param {number} [motor=1] - 2 for the joint's second motor (joint 2's ID 7)
+     */
+    setServoCentreHere(jointNumber, password, motor = 1) {
+        const payload = { joint: jointNumber, password };
+        if (motor === 2) payload.motor = 2;
+        return this.sendRequest('setServoCentreHere', payload);
+    }
+
+    /**
      * Reads the ESP32 end tool's (ID 64) whole 64-byte register array for the
      * Calibration page. Decode with endToolMemoryTable.js.
      * @returns {Promise<{type:'endToolRegisters', bytes:number[]}>}

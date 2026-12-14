@@ -234,6 +234,10 @@ function updateCalibrationServoOnlyPanels() {
     // motor that would fight the main servo, so it's not offered there.
     if (positionCorrectionSection) positionCorrectionSection.hidden = notWholeJoint || !calibrationWriteModeEnabled;
     if (followerSection) followerSection.hidden = !target.isFollower || !calibrationWriteModeEnabled;
+    const centreSection = document.getElementById('calibrationCentreHereSection');
+    if (centreSection) centreSection.hidden = target.isTool || !calibrationWriteModeEnabled;
+    const centreName = document.getElementById('calibrationCentreHereName');
+    if (centreName && !target.isTool) centreName.textContent = target.label;
     const followerLeaderName = document.getElementById('calibrationFollowerLeaderName');
     if (followerLeaderName && target.isFollower) followerLeaderName.textContent = `Joint ${target.jointNumber}'s main servo`;
 }
@@ -748,6 +752,41 @@ async function writeCommissioningRegisterWithRetry(joint, address, value, passwo
         if (attemptsLeft <= 1) throw error;
         await new Promise(resolve => setTimeout(resolve, 150));
         await writeCommissioningRegisterWithRetry(joint, address, value, password, attemptsLeft - 1, motor);
+    }
+}
+
+// ===== Set current position as 0° =====
+async function setCurrentPositionAsZero() {
+    const target = calibrationSelectedTarget();
+    if (target.isTool) {
+        showAppMessage('This only applies to a servo - select a joint first.');
+        return;
+    }
+    const password = document.getElementById('calibrationWritePassword').value;
+    if (!password) {
+        showAppMessage('Enter the control-lock password to enable editing.');
+        return;
+    }
+    const confirmed = await showConfirm(
+        `Make ${target.label}'s current position read as 0°?\n\n` +
+        `This is written to the servo's own EEPROM, so it replaces its current zero. The motor goes limp ` +
+        `for about 0.2 s and its goal is moved to the new reading, so it should not jump - support the ` +
+        `arm if this joint carries weight.`
+    );
+    if (!confirmed) return;
+
+    const button = document.getElementById('centreHereButton');
+    if (button) button.disabled = true;
+    try {
+        setCalibrationStatus(`${target.label}: setting current position as 0°...`);
+        const result = await robotArmClient.setServoCentreHere(target.jointNumber, password, target.motor);
+        await readCalibrationForTarget(target);
+        renderCalibrationTable();
+        setCalibrationStatus(result && result.message ? result.message : `${target.label}: current position is now 0°.`);
+    } catch (error) {
+        setCalibrationStatus(`Could not set ${target.label}'s 0°: ${error.message}`);
+    } finally {
+        if (button) button.disabled = false;
     }
 }
 

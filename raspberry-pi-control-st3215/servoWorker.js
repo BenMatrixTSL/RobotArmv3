@@ -135,6 +135,9 @@ const RESCAN_MIN_INTERVAL_MS    = 10000;
 //   5  = ID, 6 = Baud rate, 18 = Phase (special byte)
 const EEPROM_WRITE_BLOCKED_ADDRESSES = new Set([5, 6, 18]);
 
+// RAM torque limit (0-1000): 0 makes a servo limp without switching torque off.
+const STS_TORQUE_LIMIT_ADDR = 0x30;
+
 // address -> {bytes, min, max} for every other writable EEPROM register, used
 // to validate raw writes from the Calibration page. Mirrors the register
 // table in electron-app/stsMemoryTable.js — keep the two in sync if either
@@ -1039,6 +1042,12 @@ function calibrationServoFor(data) {
     return { sv, label: `joint ${data.joint}`, isFollower: false };
 }
 
+// Servo positions wrap at 4096 steps, so -180° and +180° are the same
+// place. Compare angles the short way round.
+function wrappedAngleDiff(a, b) {
+    return ((a - b) % 360 + 540) % 360 - 180;
+}
+
 function followerStateFor(jointIndex) {
     if (!followerState[jointIndex]) {
         followerState[jointIndex] = { parked: true, fault: null, status: null, mismatchCount: 0 };
@@ -1204,11 +1213,11 @@ async function setupFollowers() {
             }
             const leaderAngle   = leader.stepsToAngle(leaderSteps);
             const followerAngle = f.stepsToAngle(followerSteps);
-            const diff = followerAngle - leaderAngle;
+            const diff = wrappedAngleDiff(followerAngle, leaderAngle);
             if (Math.abs(diff) > FOLLOWER_MAX_MISMATCH_DEG) {
                 // The offset that would make them agree at this pose. A wrong
                 // direction also shows up here, so check at a second angle.
-                const suggested = cfg.offsetSteps + (followerSteps - f.angleToSteps(leaderAngle));
+                const suggested = cfg.offsetSteps + ((((followerSteps - f.angleToSteps(leaderAngle)) % 4096) + 6144) % 4096 - 2048);
                 await parkFollower(jointIndex, `it reads ${followerAngle.toFixed(1)}° while ID ${SERVO_IDS[jointIndex]} reads ${leaderAngle.toFixed(1)}° ` +
                     `(${diff.toFixed(1)}° apart). If they are mechanically in line, set ROBOT_ARM_J2_FOLLOWER_OFFSET_STEPS=${suggested} ` +
                     `and check again at a second angle`);
@@ -1235,7 +1244,7 @@ async function pollFollower(jointIndex, leaderStatus) {
         };
         // Only compare while both are still: on the move one can lag a little.
         if (!st.parked && !fs_.isMoving && !leaderStatus.isMoving) {
-            const diff = Math.abs(fs_.angleDegrees - leaderStatus.angleDegrees);
+            const diff = Math.abs(wrappedAngleDiff(fs_.angleDegrees, leaderStatus.angleDegrees));
             st.mismatchCount = diff > FOLLOWER_MAX_MISMATCH_DEG ? st.mismatchCount + 1 : 0;
             if (st.mismatchCount >= FOLLOWER_MISMATCH_POLLS) {
                 await parkFollower(jointIndex, `it is ${diff.toFixed(1)}° away from ID ${SERVO_IDS[jointIndex]} while both are still`);
@@ -1965,6 +1974,73 @@ async function handleBusCommand(clientId, data) {
                 reply({ type: 'success', message: `Wrote ${rawValue} to address 0x${address.toString(16)} on ${target.label}` });
             } catch (error) {
                 reply({ type: 'error', message: `Failed to write EEPROM: ${error.message}` });
+            }
+            break;
+        }
+
+        case 'setServoCentreHere': {
+            // Calibration page "Set current position as 0°": the servo's own
+            // centre calibration (128 to the torque switch) makes where it is
+            // now read 2048, i.e. 0°. Its goal still holds the old number,
+            // which now means somewhere else, so it is held limp (RAM torque
+            // limit 0) until the goal has been set to the new reading.
+            const target = calibrationServoFor(data);
+            if (target.error) { reply({ type: 'error', message: target.error }); return; }
+            const sv = target.sv;
+            const idx = data.joint - 1;
+            const word = b => (b[0] || 0) | ((b[1] || 0) << 8);
+            let savedLimit = null;
+            try {
+                savedLimit = word(await sv.readData(STS_TORQUE_LIMIT_ADDR, 2));
+                await sv.writeData(STS_TORQUE_LIMIT_ADDR, [0, 0]);
+                const before = await sv.getPosition();
+                await sv.writeData(0x37, [0]); // unlock EEPROM
+                await new Promise(r => setTimeout(r, 25));
+                await sv.writeData(40, [128]);
+                await new Promise(r => setTimeout(r, 150));
+                const after = await sv.getPosition();
+                if (!(after >= 0)) throw new Error('could not read the new position back');
+                await sv.writeData(42, [after & 0xFF, (after >> 8) & 0xFF]);
+                await new Promise(r => setTimeout(r, 20));
+                // 128 is not a torque state - put back the one in effect.
+                const torqueOn = target.isFollower ? !followerStateFor(idx).parked && !!servoTorqueEnabled[idx] : !!servoTorqueEnabled[idx];
+                await sv.writeData(40, [torqueOn ? 1 : 0]);
+                await sv.writeData(STS_TORQUE_LIMIT_ADDR, [savedLimit & 0xFF, (savedLimit >> 8) & 0xFF]);
+                savedLimit = null;
+                const correction = word(await sv.readData(31, 2));
+                const corrSteps = (correction & 0x800) ? -(correction & 0x7FF) : (correction & 0x7FF);
+                log(`[CALIBRATION] ${target.label} centred here: position ${before} -> ${after}, Position Correction now ${corrSteps}`);
+
+                let followerNote = '';
+                if (JOINT_FOLLOWERS[idx] && followerServos[idx] && servos[idx]) {
+                    await setupFollowers();
+                    const fs_ = followerSnapshot(idx);
+                    followerNote = fs_.parked
+                        ? ` The second motor (ID ${fs_.servoId}) is limp until both motors are zeroed at the same pose.`
+                        : ` Both motors of joint ${data.joint} are in line and driving together.`;
+                }
+                const trimNote = jointZeroTrimSteps[idx]
+                    ? ` A trainee zero trim is active on joint ${data.joint}, so it will not read exactly 0° until that is reset.` : '';
+                reply({ type: 'success', before, after, positionCorrection: corrSteps,
+                    message: `${target.label} now reads ${after} (0° = 2048); Position Correction ${corrSteps}.${followerNote}${trimNote}` });
+            } catch (error) {
+                // Only give the torque back once the goal is where the motor
+                // actually is; if even that fails, leave it limp.
+                let leftLimp = false;
+                if (savedLimit !== null) {
+                    try {
+                        const pos = await sv.getPosition();
+                        if (!(pos >= 0)) throw new Error('no position');
+                        await sv.writeData(42, [pos & 0xFF, (pos >> 8) & 0xFF]);
+                        await sv.writeData(40, [servoTorqueEnabled[idx] ? 1 : 0]);
+                        await sv.writeData(STS_TORQUE_LIMIT_ADDR, [savedLimit & 0xFF, (savedLimit >> 8) & 0xFF]);
+                    } catch (_) {
+                        leftLimp = true;
+                        log(`[CALIBRATION] ${target.label} centre failed and its torque could not be restored safely - left limp`);
+                    }
+                }
+                reply({ type: 'error', message: `Failed to set ${target.label} centre: ${error.message}` +
+                    (leftLimp ? ' - the motor has been left limp; check its connection, then press Rescan servos' : '') });
             }
             break;
         }
