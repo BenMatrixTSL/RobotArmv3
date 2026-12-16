@@ -166,9 +166,9 @@ Joint 2 can be driven by two ST3215s, one each side. The second (the "follower",
 
 The two motors must never fight, so the follower is **parked** (made limp by setting its RAM torque limit to 0; switching its torque off is not enough, as the bus heartbeat turns torque back on for every ID) when:
 
-- at start-up or a rescan, it reads more than 4° away from ID 2. The log and the warning give the `ROBOT_ARM_J2_FOLLOWER_OFFSET_STEPS` that would line them up at the current pose;
+- at start-up or a rescan, it reads more than 1° away from ID 2. The log and the warning give the `ROBOT_ARM_J2_FOLLOWER_OFFSET_STEPS` that would line them up at the current pose;
 - a write to it fails or is not acknowledged;
-- it reads more than 4° away from ID 2 for 5 polls in a row while both are still;
+- it reads more than 1° away from ID 2 for 5 polls in a row while both are still;
 - ID 2 itself is missing.
 
 Joint 2 then keeps working on ID 2 alone. `rescanServos` checks the follower again and, if it is now in line, sets its goal to where it is, restores its torque limit and puts it back to work.

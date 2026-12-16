@@ -238,7 +238,7 @@ function updateCalibrationServoOnlyPanels() {
         const follower = target.isTool ? null : calibrationFollowerInfo(target.jointNumber);
         nudgeNote.textContent = target.isFollower
             ? `Second motor: it is held limp while its zero is nudged (it does not move), then rejoins Joint ${target.jointNumber} ` +
-              `once it is within 4° of the main servo. Use this to line it up with the main servo.`
+              `once it is within 1° of the main servo. Use this to line it up with the main servo.`
             : follower
                 ? `Joint ${target.jointNumber} has a second motor (ID ${follower.servoId}): its zero is nudged by the same amount so both ` +
                   `stay in line. It is limp while the joint moves to centre, then rejoins.`

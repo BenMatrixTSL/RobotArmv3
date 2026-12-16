@@ -79,7 +79,9 @@ const JOINT_FOLLOWERS = {};
 })();
 // How far apart (deg) the two motors may read while still, and for how many
 // polls in a row, before the follower is parked.
-const FOLLOWER_MAX_MISMATCH_DEG = 4;
+// 1°: the two motors share a rigid shaft, so even 1.9° apart left them
+// fighting (ID 2 at 24% load and overheating while the arm stood still).
+const FOLLOWER_MAX_MISMATCH_DEG = 1;
 const FOLLOWER_MISMATCH_POLLS   = 5;
 
 // ----- ST3215 gripper end tool -----

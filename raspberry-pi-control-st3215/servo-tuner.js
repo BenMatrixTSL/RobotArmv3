@@ -54,7 +54,7 @@ const FOLLOWER_JOINT     = 2;
 const FOLLOWER_ID        = intEnv('ROBOT_ARM_J2_FOLLOWER_ID', 7);
 const FOLLOWER_DIRECTION = intEnv('ROBOT_ARM_J2_FOLLOWER_DIRECTION', -1) < 0 ? -1 : 1;
 const FOLLOWER_OFFSET    = intEnv('ROBOT_ARM_J2_FOLLOWER_OFFSET_STEPS', 0);
-const FOLLOWER_MAX_MISMATCH_STEPS = 46; // ~4°, as the server
+const FOLLOWER_MAX_MISMATCH_STEPS = 11; // ~1°, as the server
 
 /** ID 7's raw goal for ID 2's raw goal: mirrored round the centre, plus the offset. */
 function followerStepsFor(leaderSteps) {
