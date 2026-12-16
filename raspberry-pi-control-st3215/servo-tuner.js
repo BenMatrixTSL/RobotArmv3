@@ -15,6 +15,14 @@
  *
  * The arm must be in a safe resting position (near home / all joints ~0°).
  * Only one joint moves at a time; all others stay at whatever angle they're at.
+ *
+ * Joint 2's second motor (ID 7, mirrored - see servoWorker.js JOINT_FOLLOWERS
+ * and the same ROBOT_ARM_J2_FOLLOWER_* variables) is driven as a pair with
+ * ID 2: every move, speed and PID write goes to both, so the gains found are
+ * for the two motors sharing the load. If ID 7 answers but is not in line
+ * with ID 2, joint 2 is skipped entirely (not even homed) rather than let the
+ * two fight. While it runs, the tuner sends the same torque keep-alive as the
+ * server, since the servos drop their torque ~1 s after the last write.
  */
 
 const { ServoController } = require('./robotArmST3215');
@@ -36,6 +44,27 @@ const REG_MIN_STARTUP    = 0x18;  // min startup force(byte, default 16)
 const REG_PROT_TORQUE    = 0x22;  // torque% applied after an overload trip (byte, default 20)
 const REG_PROT_TIME      = 0x23;  // ms overload must persist before tripping (byte, default 200)
 const REG_OVERLOAD_TORQUE = 0x24; // load% threshold that counts as a stall/overload (byte, default 80)
+
+// ── Joint 2 second motor (same settings as servoWorker.js) ──────────────────
+function intEnv(name, fallback) {
+    const v = parseInt(process.env[name], 10);
+    return Number.isFinite(v) ? v : fallback;
+}
+const FOLLOWER_JOINT     = 2;
+const FOLLOWER_ID        = intEnv('ROBOT_ARM_J2_FOLLOWER_ID', 7);
+const FOLLOWER_DIRECTION = intEnv('ROBOT_ARM_J2_FOLLOWER_DIRECTION', -1) < 0 ? -1 : 1;
+const FOLLOWER_OFFSET    = intEnv('ROBOT_ARM_J2_FOLLOWER_OFFSET_STEPS', 0);
+const FOLLOWER_MAX_MISMATCH_STEPS = 46; // ~4°, as the server
+
+/** ID 7's raw goal for ID 2's raw goal: mirrored round the centre, plus the offset. */
+function followerStepsFor(leaderSteps) {
+    const s = FOLLOWER_DIRECTION < 0 ? 4096 + FOLLOWER_OFFSET - leaderSteps : leaderSteps + FOLLOWER_OFFSET;
+    return Math.max(0, Math.min(4095, Math.round(s)));
+}
+/** Distance between two raw positions the short way round the 0/4095 wrap. */
+function wrappedStepDiff(a, b) {
+    return ((((a - b) % 4096) + 6144) % 4096) - 2048;
+}
 
 // ── Tuning parameters ──────────────────────────────────────────────────────
 const P_CANDIDATES  = [24, 32, 40, 48, 64, 80];
@@ -71,6 +100,34 @@ const JOINT_CONFIG = {
 // relative to its actual saved 0°, not always the factory 2048.
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
+// ── Torque keep-alive ──────────────────────────────────────────────────────
+// Same broadcast as servoWorker.js's heartbeat: WRITE TORQUE_ENABLE=1 to ID
+// 0xFE, no replies. The tuner is one sequential flow, so sending it from the
+// waits below (never during a transaction) cannot collide with a reply.
+const HEARTBEAT_MS = 600;
+let heartbeatPort = null;
+let lastHeartbeatAt = 0;
+function heartbeat(force = false) {
+    if (!heartbeatPort || (!force && Date.now() - lastHeartbeatAt < HEARTBEAT_MS)) return Promise.resolve();
+    lastHeartbeatAt = Date.now();
+    const buf = Buffer.from([0xFF, 0xFF, 0xFE, 0x04, 0x03, 0x28, 0x01, 0x00]);
+    let sum = 0;
+    for (let i = 2; i < buf.length - 1; i++) sum += buf[i];
+    buf[buf.length - 1] = (~sum) & 0xFF;
+    return new Promise(resolve => {
+        const timer = setTimeout(resolve, 300);
+        heartbeatPort.write(buf, () => { clearTimeout(timer); setTimeout(resolve, 2); });
+    });
+}
+/** A wait that keeps the torque alive. Use it for every pause of ~0.5 s or more. */
+async function holdSleep(ms) {
+    const until = Date.now() + ms;
+    while (Date.now() < until) {
+        await heartbeat();
+        await sleep(Math.min(100, Math.max(0, until - Date.now())));
+    }
+}
+
 // servoWorker.js (the production bus owner) never issues a move without first
 // clearing any pending bus transaction on that controller and giving the bus
 // a brief quiet moment first (BUS_QUIET_BEFORE_MOVE_MS) — this script called
@@ -95,11 +152,12 @@ async function withRetry(ctrl, label, fn, attempts = RETRY_ATTEMPTS) {
             return await fn();
         } catch (e) {
             lastErr = e;
+            if (e.pairFault) throw e; // never retry a pair fault
             if (attempt === attempts) break;
             const delay = Math.min(RETRY_MAX_DELAY_MS, RETRY_BASE_DELAY_MS * attempt);
             console.log(`      ↻ ${label}: ${e.message} — retry ${attempt}/${attempts - 1} in ${delay} ms`);
             if (typeof ctrl.clearPendingBusTransaction === 'function') ctrl.clearPendingBusTransaction();
-            await sleep(delay);
+            await holdSleep(delay);
         }
     }
     throw new Error(`${label} failed after ${attempts} attempts: ${lastErr ? lastErr.message : 'unknown'}`);
@@ -140,24 +198,36 @@ async function avgPosition(ctrl, samples = 3) {
 
 // Wait until position stops changing for SETTLE_STABLE_NEEDED consecutive reads.
 // Much more reliable than isMoving() which clears before mechanical settling.
+// Returns { settled, ms }: a gain that never settles (oscillation, hunting)
+// must not win just because its last reading happened to be close.
 async function waitSettle(ctrl) {
+    const start = Date.now();
     let stableCount = 0;
     let lastPos = await ctrl.getPosition().catch(() => -1);
     const deadline = Date.now() + SETTLE_TIMEOUT_MS;
     while (Date.now() < deadline) {
+        await heartbeat();
         await sleep(SETTLE_POLL_MS);
         const pos = await ctrl.getPosition().catch(() => lastPos);
         if (Math.abs(pos - lastPos) <= SETTLE_THRESHOLD) {
             stableCount++;
-            if (stableCount >= SETTLE_STABLE_NEEDED) return;
+            if (stableCount >= SETTLE_STABLE_NEEDED) {
+                if (ctrl.checkPair) await ctrl.checkPair();
+                return { settled: true, ms: Date.now() - start - SETTLE_STABLE_NEEDED * SETTLE_POLL_MS };
+            }
         } else {
             stableCount = 0;
         }
         lastPos = pos;
     }
     // Timed out — proceed anyway but add a safety pause
-    await sleep(200);
+    await holdSleep(200);
+    if (ctrl.checkPair) await ctrl.checkPair();
+    return { settled: false, ms: SETTLE_TIMEOUT_MS };
 }
+
+// Penalty (degrees) added to a score when the joint did not settle in time.
+const UNSETTLED_PENALTY_DEG = 5;
 
 async function unlockAndWritePID(ctrl, p, d, i, startup) {
     await sleep(200);  // ensure servo is fully settled before touching EEPROM
@@ -178,6 +248,12 @@ async function unlockAndWritePID(ctrl, p, d, i, startup) {
         if (back[0] !== p || back[1] !== d || back[2] !== i) {
             throw new Error(`read-back P=${back[0]} D=${back[1]} I=${back[2]} does not match`);
         }
+        if (ctrl.follower) {
+            const fb = await ctrl.follower.readData(REG_P_COEF, 3);
+            if (fb[0] !== p || fb[1] !== d || fb[2] !== i) {
+                throw new Error(`ID ${ctrl.follower.servoIdNumber} read-back P=${fb[0]} D=${fb[1]} I=${fb[2]} does not match`);
+            }
+        }
     });
 }
 
@@ -190,19 +266,21 @@ async function unlockAndWritePID(ctrl, p, d, i, startup) {
 async function settledError(ctrl, homeSteps, targetSteps) {
     await setSpeedRetry(ctrl, TEST_SPEED);
     await moveTo(ctrl, targetSteps);
-    await waitSettle(ctrl);
-    await sleep(POST_SETTLE_DWELL_MS);
+    const s1 = await waitSettle(ctrl);
+    await holdSleep(POST_SETTLE_DWELL_MS);
     const atTarget = await avgPosition(ctrl, 5);
     const fwdErr   = Math.abs(ctrl.stepsToAngle(atTarget) - ctrl.stepsToAngle(targetSteps));
 
     await setSpeedRetry(ctrl, TEST_SPEED);
     await moveTo(ctrl, homeSteps);
-    await waitSettle(ctrl);
-    await sleep(POST_SETTLE_DWELL_MS);
+    const s2 = await waitSettle(ctrl);
+    await holdSleep(POST_SETTLE_DWELL_MS);
     const atHome   = await avgPosition(ctrl, 5);
     const retErr   = Math.abs(ctrl.stepsToAngle(atHome) - ctrl.stepsToAngle(homeSteps));
 
-    return { fwdErr, retErr, score: fwdErr + retErr * 0.5 };
+    const settled = s1.settled && s2.settled;
+    return { fwdErr, retErr, settled, settleMs: Math.max(s1.ms, s2.ms),
+             score: fwdErr + retErr * 0.5 + (settled ? 0 : UNSETTLED_PENALTY_DEG) };
 }
 
 /**
@@ -212,27 +290,35 @@ async function settledError(ctrl, homeSteps, targetSteps) {
 async function stepResponse(ctrl, homeSteps, targetSteps) {
     await setSpeedRetry(ctrl, TEST_SPEED);
     await moveTo(ctrl, targetSteps);
-    await waitSettle(ctrl);
-    await sleep(POST_SETTLE_DWELL_MS);
+    const s1 = await waitSettle(ctrl);
+    await holdSleep(POST_SETTLE_DWELL_MS);
     const atTarget  = await avgPosition(ctrl);
     const forwardErr = Math.abs(ctrl.stepsToAngle(atTarget) - ctrl.stepsToAngle(targetSteps));
 
     await setSpeedRetry(ctrl, TEST_SPEED);
     await moveTo(ctrl, homeSteps);
-    await waitSettle(ctrl);
-    await sleep(POST_SETTLE_DWELL_MS);
+    const s2 = await waitSettle(ctrl);
+    await holdSleep(POST_SETTLE_DWELL_MS);
     const atHome   = await avgPosition(ctrl);
     const returnErr = Math.abs(ctrl.stepsToAngle(atHome) - ctrl.stepsToAngle(homeSteps));
 
-    // Score: forward tracking weighted higher than return (gravity affects one direction)
-    return { forwardErr, returnErr, score: forwardErr + returnErr * 0.5 };
+    // Score: forward tracking weighted higher than return (gravity affects one
+    // direction), plus a penalty if either move never settled.
+    const settled = s1.settled && s2.settled;
+    return { forwardErr, returnErr, settled, settleMs: Math.max(s1.ms, s2.ms),
+             score: forwardErr + returnErr * 0.5 + (settled ? 0 : UNSETTLED_PENALTY_DEG) };
+}
+
+/** Text for one measured candidate. */
+function describe(r, fwd, ret) {
+    return `fwd=${fwd.toFixed(3)}°  ret=${ret.toFixed(3)}°  settle=${r.settled ? (r.settleMs / 1000).toFixed(1) + 's' : 'NO (hunting)'}  score=${r.score.toFixed(3)}`;
 }
 
 // ── Per-joint tuning ───────────────────────────────────────────────────────
 async function tuneJoint(ctrl, jointId) {
     const cfg = JOINT_CONFIG[jointId];
     console.log(`\n${'─'.repeat(56)}`);
-    console.log(`  ${cfg.label}  (servo ID ${jointId})`);
+    console.log(`  ${cfg.label}  (servo ID ${jointId}${ctrl.follower ? ` + ID ${ctrl.follower.servoIdNumber} as a pair` : ''})`);
     console.log('─'.repeat(56));
 
     // ── Read diagnostics ──
@@ -258,7 +344,7 @@ async function tuneJoint(ctrl, jointId) {
 
     // ── Baseline with current settings ──
     const baseline = await withRetry(ctrl, 'baseline measurement', () => stepResponse(ctrl, homeSteps, targetSteps), 3);
-    console.log(`\n  Baseline (P=${origP} D=${origD}): fwd=${baseline.forwardErr.toFixed(3)}°  ret=${baseline.returnErr.toFixed(3)}°  score=${baseline.score.toFixed(3)}`);
+    console.log(`\n  Baseline (P=${origP} D=${origD}): ${describe(baseline, baseline.forwardErr, baseline.returnErr)}`);
 
     let bestP = origP, bestD = origD, bestScore = baseline.score;
 
@@ -274,11 +360,12 @@ async function tuneJoint(ctrl, jointId) {
             await unlockAndWritePID(ctrl, p, origD, origI, origStartup);
             r = await stepResponse(ctrl, homeSteps, targetSteps);
         } catch (e) {
+            if (e.pairFault) throw e;
             console.log(`    P=${p.toString().padStart(2)}: skipped — ${e.message}`);
             continue;
         }
         const flag = r.score < bestScore ? ' ←best' : '';
-        console.log(`    P=${p.toString().padStart(2)}: fwd=${r.forwardErr.toFixed(3)}°  ret=${r.returnErr.toFixed(3)}°  score=${r.score.toFixed(3)}${flag}`);
+        console.log(`    P=${p.toString().padStart(2)}: ${describe(r, r.forwardErr, r.returnErr)}${flag}`);
         if (r.score < bestScore) { bestScore = r.score; bestP = p; }
     }
 
@@ -294,11 +381,12 @@ async function tuneJoint(ctrl, jointId) {
             await unlockAndWritePID(ctrl, bestP, d, origI, origStartup);
             r = await stepResponse(ctrl, homeSteps, targetSteps);
         } catch (e) {
+            if (e.pairFault) throw e;
             console.log(`    D=${d.toString().padStart(2)}: skipped — ${e.message}`);
             continue;
         }
         const flag = r.score < bestScore ? ' ←best' : '';
-        console.log(`    D=${d.toString().padStart(2)}: fwd=${r.forwardErr.toFixed(3)}°  ret=${r.returnErr.toFixed(3)}°  score=${r.score.toFixed(3)}${flag}`);
+        console.log(`    D=${d.toString().padStart(2)}: ${describe(r, r.forwardErr, r.returnErr)}${flag}`);
         if (r.score < bestScore) { bestScore = r.score; bestD = d; }
     }
 
@@ -318,7 +406,7 @@ async function tuneJoint(ctrl, jointId) {
     // (a skipped candidate may have left a different value in EEPROM).
     await unlockAndWritePID(ctrl, bestP, bestD, 0, origStartup);
     const iBase = await withRetry(ctrl, 'I baseline measurement', () => settledError(ctrl, homeSteps, targetSteps), 3);
-    console.log(`    I= 0: fwd=${iBase.fwdErr.toFixed(3)}°  ret=${iBase.retErr.toFixed(3)}°  score=${iBase.score.toFixed(3)}  (baseline)`);
+    console.log(`    I= 0: ${describe(iBase, iBase.fwdErr, iBase.retErr)}  (baseline)`);
     let bestI = 0, bestIScore = iBase.score;
 
     for (const iVal of I_CANDIDATES) {
@@ -328,11 +416,12 @@ async function tuneJoint(ctrl, jointId) {
             await unlockAndWritePID(ctrl, bestP, bestD, iVal, origStartup);
             r = await settledError(ctrl, homeSteps, targetSteps);
         } catch (e) {
+            if (e.pairFault) throw e;
             console.log(`    I= ${iVal}: skipped — ${e.message}`);
             continue;
         }
         const flag = r.score < bestIScore ? ' ←best' : '';
-        console.log(`    I= ${iVal}: fwd=${r.fwdErr.toFixed(3)}°  ret=${r.retErr.toFixed(3)}°  score=${r.score.toFixed(3)}${flag}`);
+        console.log(`    I= ${iVal}: ${describe(r, r.fwdErr, r.retErr)}${flag}`);
         if (r.score < bestIScore) { bestIScore = r.score; bestI = iVal; }
     }
 
@@ -360,6 +449,53 @@ async function tuneJoint(ctrl, jointId) {
     };
 }
 
+// ── Joint 2 as a pair ──────────────────────────────────────────────────────
+/**
+ * Wraps ID 2's controller so moves, speed, torque and register writes also go
+ * to ID 7 (goals mirrored), while reads and positions come from ID 2. After
+ * every settle, checkPair() makes sure ID 7 is still with ID 2; if not, it is
+ * made limp and the joint's tuning stops.
+ */
+function pairController(leader, follower) {
+    const both = name => async (...args) => {
+        const r = await leader[name](...args);
+        await follower[name](...args);
+        return r;
+    };
+    const extra = {
+        follower,
+        moveToPosition: async steps => {
+            await leader.moveToPosition(steps);
+            await follower.moveToPosition(followerStepsFor(steps));
+        },
+        setSpeed: both('setSpeed'),
+        startServo: both('startServo'),
+        writeData: both('writeData'),
+        clearPendingBusTransaction: () => {
+            if (typeof leader.clearPendingBusTransaction === 'function') leader.clearPendingBusTransaction();
+            if (typeof follower.clearPendingBusTransaction === 'function') follower.clearPendingBusTransaction();
+        },
+        checkPair: async () => {
+            const lead = await leader.getPosition().catch(() => -1);
+            const fol  = await follower.getPosition().catch(() => -1);
+            const gap  = lead >= 0 && fol >= 0 ? wrappedStepDiff(fol, followerStepsFor(lead)) : null;
+            if (gap !== null && Math.abs(gap) <= FOLLOWER_MAX_MISMATCH_STEPS) return;
+            await follower.setTorqueLimit(0).catch(() => {});
+            const err = new Error(`ID ${follower.servoIdNumber} fell out of line with ID ${leader.servoIdNumber}` +
+                (gap === null ? '' : ` (${(Math.abs(gap) * 360 / 4096).toFixed(1)}° apart)`) + ' - it has been made limp and joint 2 tuning stopped');
+            err.pairFault = true;
+            throw err;
+        },
+    };
+    return new Proxy(leader, {
+        get(target, prop) {
+            if (prop in extra) return extra[prop];
+            const v = target[prop];
+            return typeof v === 'function' ? v.bind(target) : v;
+        },
+    });
+}
+
 // ── Main ───────────────────────────────────────────────────────────────────
 async function main() {
     console.log('═'.repeat(56));
@@ -384,12 +520,54 @@ async function main() {
         controllers[id] = ctrl;
     }
 
+    // Joint 2's second motor, if configured.
+    let follower = null;
+    if (FOLLOWER_ID > 0) {
+        follower = new ServoController(FOLLOWER_JOINT, port, FOLLOWER_ID, BAUD_RATE);
+        await follower.open();
+    }
+
     // Route all bus data to every controller — each filters its own ID
     port.on('data', data => {
         for (const c of Object.values(controllers)) c.handleIncomingData(data);
+        if (follower) follower.handleIncomingData(data);
     });
+    heartbeatPort = port;
 
     await sleep(500);
+
+    // ── Joint 2 pair check ─────────────────────────────────────────────────
+    // skipJoint2: ID 7 answers but is not in line with ID 2, so joint 2 must
+    // not move at all (homing included) - the two would fight.
+    let skipJoint2 = false;
+    if (follower) {
+        const alive = await follower.ping().catch(() => false);
+        if (!alive) {
+            console.log(`J2: second motor ID ${FOLLOWER_ID} not found - tuning ID 2 on its own.`);
+            follower = null;
+        } else {
+            const lead = await controllers[FOLLOWER_JOINT].getPosition().catch(() => -1);
+            const fol  = await follower.getPosition().catch(() => -1);
+            const gap  = lead >= 0 && fol >= 0 ? wrappedStepDiff(fol, followerStepsFor(lead)) : null;
+            if (gap === null || Math.abs(gap) > FOLLOWER_MAX_MISMATCH_STEPS) {
+                console.log(`J2: ⚠ ID ${FOLLOWER_ID} is ${gap === null ? 'unreadable' : (Math.abs(gap) * 360 / 4096).toFixed(1) + '° out of line with ID 2'}` +
+                    ` - joint 2 will NOT be moved or tuned. Line them up on the Calibration page first.`);
+                // Keep it limp so the keep-alive cannot make it hold against ID 2.
+                await follower.setTorqueLimit(0).catch(() => {});
+                skipJoint2 = true;
+                follower = null;
+            } else {
+                console.log(`J2: ID ${FOLLOWER_ID} is in line with ID 2 (${(Math.abs(gap) * 360 / 4096).toFixed(1)}°) - tuning them as a pair.`);
+                // The server may have left it limp (RAM torque limit 0): give
+                // it its full strength back, holding where it is.
+                await follower.moveToPosition(fol);
+                let maxTorquePct = 100;
+                try { maxTorquePct = await follower.readMaxTorque(); } catch (_) {}
+                await follower.setTorqueLimit(maxTorquePct);
+                controllers[FOLLOWER_JOINT] = pairController(controllers[FOLLOWER_JOINT], follower);
+            }
+        }
+    }
 
     // ── Home all joints to 0° (raw step 2048) before tuning ────────────────
     console.log('Homing all joints to 0° — please stand clear...');
@@ -397,6 +575,7 @@ async function main() {
     for (const idStr of Object.keys(JOINT_CONFIG)) {
         const id   = parseInt(idStr);
         const ctrl = controllers[id];
+        if (id === FOLLOWER_JOINT && skipJoint2) { console.log(`  J${id}: left where it is (motors out of line)`); continue; }
         const alive = await ctrl.ping().catch(() => false);
         if (!alive) { console.log(`  J${id}: no response — skipping home`); continue; }
         await ctrl.startServo();
@@ -406,11 +585,12 @@ async function main() {
     }
     // Wait for all joints to fully settle at home
     console.log('Waiting for all joints to reach home...');
-    await sleep(2000);
+    await holdSleep(2000);
     for (const idStr of Object.keys(JOINT_CONFIG)) {
         const ctrl = controllers[parseInt(idStr)];
+        if (parseInt(idStr) === FOLLOWER_JOINT && skipJoint2) continue;
         await waitSettle(ctrl).catch(() => {});
-        await sleep(POST_SETTLE_DWELL_MS);
+        await holdSleep(POST_SETTLE_DWELL_MS);
         console.log(`  J${idStr} settled`);
     }
     console.log('All joints at home. Starting tuning sweep.\n');
@@ -432,6 +612,10 @@ async function main() {
             console.log(`J${id}: skipped (not in --joint filter)`);
             continue;
         }
+        if (id === FOLLOWER_JOINT && skipJoint2) {
+            console.log(`\nJ${id}: skipped - ID ${FOLLOWER_ID} is out of line with ID 2.`);
+            continue;
+        }
 
         const alive = await ctrl.ping().catch(() => false);
         if (!alive) {
@@ -441,6 +625,7 @@ async function main() {
 
         await ctrl.startServo();
         await sleep(100);
+        await heartbeat(true);
 
         try {
             results[id] = await tuneJoint(ctrl, id);
@@ -457,7 +642,7 @@ async function main() {
             await setSpeedRetry(ctrl, HOME_SPEED);
             await moveTo(ctrl, 2048);
             await waitSettle(ctrl).catch(() => {});
-            await sleep(POST_SETTLE_DWELL_MS);
+            await holdSleep(POST_SETTLE_DWELL_MS);
         } catch (e) {
             console.error(`\nJ${id}: failed to return to 0° after tuning: ${e.message}`);
         }
@@ -471,7 +656,8 @@ async function main() {
     console.log('═'.repeat(56));
     for (const [id, r] of Object.entries(results)) {
         const d = r.diagnostics;
-        console.log(`  J${id}: P=${r.p}  D=${r.d}  I=${r.i}${r.i > 0 ? ' ⚡' : ''}  MinStartup=${r.minStartupForce}`);
+        const pairText = Number(id) === FOLLOWER_JOINT && controllers[id].follower ? `   (also written to ID ${FOLLOWER_ID})` : '';
+        console.log(`  J${id}: P=${r.p}  D=${r.d}  I=${r.i}${r.i > 0 ? ' ⚡' : ''}  MinStartup=${r.minStartupForce}${pairText}`);
         console.log(`       MaxTorque=${d.maxTorque}  UnloadingCond=0b${d.unloadingCond.toString(2).padStart(8,'0')}  OverloadTorque=${d.overloadTorquePct}%  ProtTorque=${d.protTorquePct}%  ProtTime=${d.protTimeMs}ms`);
     }
     console.log('');
