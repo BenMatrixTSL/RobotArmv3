@@ -540,6 +540,22 @@ const COMMISSIONING_OVERRIDES = {
     0x23: { value: 50, label: 'Protection time' },
     0x24: { value: 40, label: 'Overload torque' },
 };
+// Per-joint PID (0x15 P, 0x16 D, 0x17 I) from the servo-tuner.js run on the
+// re-engineered arm, 16 Dec 2026 (±15° steps at ~44°/s from home). These win
+// over COMMISSIONING_OVERRIDES above. Joint 2 is its two motors (ID 2 + ID 7)
+// tuned as a pair; its I is 0 because integral on two motors locked to one
+// shaft winds up against itself (ID 2 load 21% -> 12% when I went 2 -> 0).
+const COMMISSIONING_JOINT_PID = {
+    1: { p: 20, d: 16, i: 8 },
+    2: { p: 80, d: 32, i: 0 },
+    3: { p: 80, d: 64, i: 8 },
+    4: { p: 80, d: 32, i: 0 },
+    5: { p: 80, d: 32, i: 8 },
+    6: { p: 48, d: 32, i: 0 },
+};
+const COMMISSIONING_PID_ADDRESSES = { 0x15: 'p', 0x16: 'd', 0x17: 'i' };
+const COMMISSIONING_PID_LABELS = { 0x15: 'P coefficient', 0x16: 'D coefficient', 0x17: 'I coefficient' };
+
 const COMMISSIONING_MIN_ANGLE_ADDRESS = 0x09;
 const COMMISSIONING_MAX_ANGLE_ADDRESS = 0x0B;
 const COMMISSIONING_MIN_ADDRESS = 0x07;
@@ -601,6 +617,11 @@ function commissioningWritesForJoint(jointNumber) {
             if (reg.address === COMMISSIONING_MAX_ANGLE_ADDRESS) {
                 return { address: reg.address, bytes: reg.bytes, value: angleLimits.max, label: 'Max angle limit', isOverride: true };
             }
+            const pid = COMMISSIONING_JOINT_PID[jointNumber];
+            const pidKey = COMMISSIONING_PID_ADDRESSES[reg.address];
+            if (pid && pidKey && typeof pid[pidKey] === 'number') {
+                return { address: reg.address, bytes: reg.bytes, value: pid[pidKey], label: COMMISSIONING_PID_LABELS[reg.address], isOverride: true };
+            }
             const override = COMMISSIONING_OVERRIDES[reg.address];
             return {
                 address: reg.address,
@@ -644,8 +665,11 @@ async function commissionAllServos() {
     }
 
     const globalOverridesSummary = Object.entries(COMMISSIONING_OVERRIDES)
+        .filter(([address]) => !COMMISSIONING_PID_ADDRESSES[Number(address)])
         .map(([address, o]) => `0x${Number(address).toString(16).toUpperCase()} (${o.label}) = ${o.value}`)
-        .join('\n');
+        .join('\n') + '\nPID (P / D / I) per joint: ' +
+        Object.entries(COMMISSIONING_JOINT_PID).map(([j, v]) => `J${j} ${v.p}/${v.d}/${v.i}`).join(', ') +
+        ' (joint 2\'s second motor gets joint 2\'s values)';
     const defaultCount = commissioningWritesForJoint(1).filter(r => !r.isOverride).length;
     const confirmed = await showConfirm(
         `Write default values to all ${COMMISSIONING_JOINT_COUNT} servos?\n\n${globalOverridesSummary}\n` +
@@ -675,7 +699,8 @@ async function commissionAllServos() {
                 failures.push(`Joint ${joint}: couldn't read current EEPROM (${error.message}) - writing every register unconditionally`);
             }
 
-            for (const { address, value, label, bytes } of commissioningWritesForJoint(joint)) {
+            const jointWrites = commissioningWritesForJoint(joint);
+            for (const { address, value, label, bytes } of jointWrites) {
                 const addrHex = '0x' + address.toString(16).toUpperCase();
                 if (currentBytes && rawValueAtAddress(currentBytes, address, bytes) === value) {
                     skippedCount++;
@@ -690,6 +715,42 @@ async function commissionAllServos() {
                     // transient bus hiccup must not silently abort every
                     // write after it, so record the failure and keep going.
                     failures.push(`Joint ${joint} ${addrHex} (${label}): ${error.message}`);
+                }
+            }
+
+            // A joint's second motor (joint 2's ID 7) gets the same values,
+            // with its angle limits mirrored, so the pair stays matched.
+            const follower = calibrationFollowerInfo(joint);
+            if (follower && follower.present) {
+                const name = `Joint ${joint} motor 2 (ID ${follower.servoId})`;
+                let fBytes = null;
+                try {
+                    fBytes = (await robotArmClient.readServoEepromRaw(joint, 2)).eepromBytes;
+                } catch (error) {
+                    failures.push(`${name}: couldn't read current EEPROM (${error.message}) - writing every register unconditionally`);
+                }
+                const lim = jointWrites.reduce((acc, w) => {
+                    if (w.address === COMMISSIONING_MIN_ANGLE_ADDRESS) acc.min = w.value;
+                    if (w.address === COMMISSIONING_MAX_ANGLE_ADDRESS) acc.max = w.value;
+                    return acc;
+                }, {});
+                const mirrored = followerAngleLimitsFrom(lim.min, lim.max, follower);
+                for (const w of jointWrites) {
+                    let value = w.value;
+                    if (w.address === COMMISSIONING_MIN_ANGLE_ADDRESS) value = mirrored.min;
+                    if (w.address === COMMISSIONING_MAX_ANGLE_ADDRESS) value = mirrored.max;
+                    const addrHex = '0x' + w.address.toString(16).toUpperCase();
+                    if (fBytes && rawValueAtAddress(fBytes, w.address, w.bytes) === value) {
+                        skippedCount++;
+                        continue;
+                    }
+                    setCalibrationStatus(`${name}: writing ${w.label} (${addrHex}) = ${value}...`);
+                    try {
+                        await writeCommissioningRegisterWithRetry(joint, w.address, value, password, 2, 2);
+                        successCount++;
+                    } catch (error) {
+                        failures.push(`${name} ${addrHex} (${w.label}): ${error.message}`);
+                    }
                 }
             }
         }

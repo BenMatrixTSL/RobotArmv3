@@ -1503,10 +1503,13 @@
                     that isn't already at its target value - for bringing a freshly replaced or factory-reset
                     servo back to the arm's known-good configuration, and doing so quickly on a re-run since only
                     what's actually changed gets written. Most registers get their factory default, except: 0x0E
-                    (Max input voltage) &rarr; 140, 0x17 (I coefficient) &rarr; 10, 0x1C (Protection current)
+                    (Max input voltage) &rarr; 140, 0x1C (Protection current)
                     &rarr; 100, 0x22 (Protective torque) &rarr; 10, 0x23 (Protection time) &rarr; 50, and 0x24
                     (Overload torque) &rarr; 40 on every joint, plus 0x09/0x0B (Min/Max angle limit) &rarr; that
-                    joint's own travel range, read live from the currently loaded kinematics.urdf. ID, Baud rate,
+                    joint's own travel range, read live from the currently loaded kinematics.urdf, and P/D/I
+                    (0x15-0x17) &rarr; each joint's tuned values (J1 20/16/8, J2 80/32/0, J3 80/64/8, J4 80/32/0,
+                    J5 80/32/8, J6 48/32/0). Joint 2's second motor (ID 7) gets joint 2's values, with its angle
+                    limits mirrored. ID, Baud rate,
                     Phase, and Position Correction (0x1F - handled separately, as it's per-servo zero-point
                     calibration, not a generic default) are never touched.
                 </p>
@@ -2027,7 +2030,7 @@
     <script src="stsMemoryTable.js"></script>
     <script src="endToolMemoryTable.js?v=20261109"></script>
     <!-- Calibration Page: reads and displays a servo's full EEPROM against the memory table -->
-    <script src="calibrationPage.js?v=20261214d"></script>
+    <script src="calibrationPage.js?v=20261216"></script>
     <script src="cameraView.js?v=20260616"></script>
     <!-- Main Application: UI logic and event handlers -->
     <script src="tabIcons.js?v=20261111"></script>
