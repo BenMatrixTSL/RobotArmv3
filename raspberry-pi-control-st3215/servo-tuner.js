@@ -516,6 +516,9 @@ async function main() {
     for (const idStr of Object.keys(JOINT_CONFIG)) {
         const id   = parseInt(idStr);
         const ctrl = new ServoController(id, port, id, BAUD_RATE);
+        // Same joint directions as the server (ROBOT_ARM_J<n>_DIRECTION), so
+        // each joint's test move goes the same, safe way round.
+        ctrl.setDirection(intEnv(`ROBOT_ARM_J${id}_DIRECTION`, 1) < 0 ? -1 : 1);
         await ctrl.open();
         controllers[id] = ctrl;
     }

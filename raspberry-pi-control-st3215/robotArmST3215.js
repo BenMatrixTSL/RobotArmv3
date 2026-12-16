@@ -1490,8 +1490,10 @@ class ServoController {
         const position    = Math.max(0, decodeSignMagnitude(word(STS_PRESENT_POSITION_L), 15));
         const angleDegrees = this.stepsToAngle(position);
         const isMoving    = data[STS_MOVING - startAddr] !== 0;
-        const speedSigned = decodeSignMagnitude(word(STS_PRESENT_SPEED_L), 15);   // steps/s
-        const loadSigned  = decodeSignMagnitude(word(STS_PRESENT_LOAD_L), 10) * 0.1; // %
+        // Signed in the joint's own direction (see setDirection), so a reversed
+        // joint reports + for movement/effort towards + angles like the others.
+        const speedSigned = this.direction * decodeSignMagnitude(word(STS_PRESENT_SPEED_L), 15);   // steps/s
+        const loadSigned  = this.direction * decodeSignMagnitude(word(STS_PRESENT_LOAD_L), 10) * 0.1; // %
         const speed       = Math.abs(speedSigned);
         const load        = Math.round(Math.abs(loadSigned) * 10) / 10;
         const voltage     = data[STS_PRESENT_VOLTAGE - startAddr] * 0.1;
@@ -1594,10 +1596,11 @@ class ServoController {
         const data = await this.readData(STS_MIN_ANGLE_LIMIT, 4);
         const minSteps = this.makeWord(data[0], data[1]);
         const maxSteps = this.makeWord(data[2], data[3]);
-        return {
-            minAngleDeg: (minSteps - CENTER_POSITION) / STEPS_PER_DEGREE,
-            maxAngleDeg: (maxSteps - CENTER_POSITION) / STEPS_PER_DEGREE,
-        };
+        // Raw limits are in the servo's own direction; on a reversed joint the
+        // raw minimum is the joint's maximum angle.
+        const a = this.direction * (minSteps - CENTER_POSITION) / STEPS_PER_DEGREE;
+        const b = this.direction * (maxSteps - CENTER_POSITION) / STEPS_PER_DEGREE;
+        return { minAngleDeg: Math.min(a, b), maxAngleDeg: Math.max(a, b) };
     }
 
     /**
@@ -1610,8 +1613,12 @@ class ServoController {
     async writeAngleLimits(minAngleDeg, maxAngleDeg) {
         // Factory-centre conversion, not angleToSteps(): a trainee zero trim must
         // never end up baked into the servo's EEPROM limits (see readAngleLimits)
-        const minSteps = Math.max(MIN_POSITION, Math.min(MAX_POSITION, Math.round(CENTER_POSITION + minAngleDeg * STEPS_PER_DEGREE)));
-        const maxSteps = Math.max(MIN_POSITION, Math.min(MAX_POSITION, Math.round(CENTER_POSITION + maxAngleDeg * STEPS_PER_DEGREE)));
+        // On a reversed joint (setDirection(-1)) the joint's maximum angle is
+        // the servo's raw minimum, so the two ends swap.
+        const ends = [minAngleDeg, maxAngleDeg].map(deg =>
+            Math.max(MIN_POSITION, Math.min(MAX_POSITION, Math.round(CENTER_POSITION + this.direction * deg * STEPS_PER_DEGREE))));
+        const minSteps = Math.min(ends[0], ends[1]);
+        const maxSteps = Math.max(ends[0], ends[1]);
         await this.writeData(STS_EEPROM_LOCK, [0]); // unlock EEPROM
         await new Promise(r => setTimeout(r, 25));
         await this.writeData(STS_MIN_ANGLE_LIMIT, [

@@ -66,6 +66,13 @@ function intEnv(name, fallback) {
 //   ROBOT_ARM_J2_FOLLOWER_OFFSET_STEPS  steps to add so both motors agree on
 //                                       0°, default 0. The start-up check logs
 //                                       the value to use if they don't.
+// Which way each joint turns relative to its servo: 1 as built, -1 reversed
+// (ROBOT_ARM_J<n>_DIRECTION). Joint 2 with its second motor is reversed on the
+// re-engineered arm - set in the service's environment, not here. A
+// follower's own direction is this times ROBOT_ARM_J2_FOLLOWER_DIRECTION
+// (which stays relative: -1 = mirrored to its main servo).
+const JOINT_DIRECTIONS = [1, 2, 3, 4, 5, 6].map(n => intEnv(`ROBOT_ARM_J${n}_DIRECTION`, 1) < 0 ? -1 : 1);
+
 const JOINT_FOLLOWERS = {};
 (function configureFollowers() {
     const id = intEnv('ROBOT_ARM_J2_FOLLOWER_ID', 7);
@@ -451,8 +458,8 @@ function rebuildJointConfigsCache() {
     for (let i = 0; i < servos.length; i++) {
         const zeroTrimDegrees = zeroTrimStepsToDegrees(jointZeroTrimSteps[i]);
         joints.push(servos[i] !== null
-            ? { jointNumber: i + 1, servoId: servos[i].servoIdNumber, available: true, zeroTrimDegrees }
-            : { jointNumber: i + 1, servoId: SERVO_IDS[i], available: false, zeroTrimDegrees });
+            ? { jointNumber: i + 1, servoId: servos[i].servoIdNumber, available: true, zeroTrimDegrees, direction: JOINT_DIRECTIONS[i] }
+            : { jointNumber: i + 1, servoId: SERVO_IDS[i], available: false, zeroTrimDegrees, direction: JOINT_DIRECTIONS[i] });
         if (JOINT_FOLLOWERS[i]) {
             const f = followerSnapshot(i);
             joints[i].follower = {
@@ -1180,7 +1187,7 @@ async function setupFollowers() {
             if (!followerServos[jointIndex]) {
                 const f = new RobotArm.ServoController(jointNum, sharedSerialPort, cfg.id, SERIAL_BAUDRATE);
                 await f.open();
-                f.setDirection(cfg.direction);
+                f.setDirection(JOINT_DIRECTIONS[jointIndex] * cfg.direction);
                 followerServos[jointIndex] = f;
                 refreshDataRoutingControllers();
             }
@@ -1380,6 +1387,7 @@ async function initializeServos() {
         servos[i] = null;
         if (i > 0) await new Promise(r => setTimeout(r, 150));
         const servo = new RobotArm.ServoController(i + 1, sharedSerialPort, SERVO_IDS[i], SERIAL_BAUDRATE);
+        servo.setDirection(JOINT_DIRECTIONS[i]);
         try {
             await servo.open();
             servos[i] = servo;
@@ -1439,6 +1447,7 @@ async function initializeServos() {
 async function createAndInitializeServo(jointIndex) {
     const servoId = SERVO_IDS[jointIndex];
     const raw     = new RobotArm.ServoController(jointIndex + 1, sharedSerialPort, servoId, SERIAL_BAUDRATE);
+    raw.setDirection(JOINT_DIRECTIONS[jointIndex]);
     await raw.open();
     // Joint 2 with a second motor: the wrapper repeats every write to it.
     const servo = gangServo(jointIndex, raw);

@@ -587,8 +587,15 @@ function commissioningAngleLimitsForJoint(jointNumber) {
     if (!limits || typeof limits.lowerRadians !== 'number' || typeof limits.upperRadians !== 'number') {
         throw new Error(`No joint limits available for Joint ${jointNumber} - kinematics.urdf may not have loaded yet`);
     }
-    const min = Math.round(COMMISSIONING_CENTER_STEP + limits.lowerRadians * COMMISSIONING_STEPS_PER_RADIAN);
-    const max = Math.round(COMMISSIONING_CENTER_STEP + limits.upperRadians * COMMISSIONING_STEPS_PER_RADIAN);
+    // A reversed joint (server ROBOT_ARM_J<n>_DIRECTION=-1) turns its servo
+    // the other way, so the joint's upper limit is the servo's raw minimum.
+    const configs = (robotArmClient && robotArmClient.jointConfigs) || [];
+    const cfg = configs.find(j => j && j.jointNumber === jointNumber);
+    const direction = cfg && cfg.direction === -1 ? -1 : 1;
+    const a = Math.round(COMMISSIONING_CENTER_STEP + direction * limits.lowerRadians * COMMISSIONING_STEPS_PER_RADIAN);
+    const b = Math.round(COMMISSIONING_CENTER_STEP + direction * limits.upperRadians * COMMISSIONING_STEPS_PER_RADIAN);
+    const min = Math.min(a, b);
+    const max = Math.max(a, b);
     return {
         min: Math.max(0, Math.min(4094, min)),
         max: Math.max(1, Math.min(4095, max)),
