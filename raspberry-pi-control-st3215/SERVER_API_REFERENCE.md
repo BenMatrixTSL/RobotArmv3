@@ -190,6 +190,8 @@ With no servo at ID 7 nothing changes: joint 2 runs on ID 2 as before.
 
 **Calibration page.** `readServoEepromRaw` and `writeServoEepromRaw` take an optional `motor: 2` to read or write ID 7's registers instead of ID 2's (`{joint: 2, motor: 2, ...}`). Writing address 42 (goal position) to the second motor is refused, as driving it on its own would make it fight ID 2. The page lists "Joint 2 motor 2 (ID 7)" in its dropdown while the server reports the follower, and offers **Copy Settings from Main Servo**: every writable EEPROM register from 0x07 to 0x27 is copied from ID 2, with the angle limits mirrored (`min = 4096 + offset − max₂`, `max = 4096 + offset − min₂`). Position Correction, ID, Baud rate and Phase are not copied.
 
+`nudgePositionCorrection {joint, steps, password}` and `setServoCentreHere {joint, password}` (both password-gated) always treat joint 2 as a pair when ID 7 is present, whichever motor is given: the nudge moves both zeros (ID 7's mirrored) and then both motors drive the joint to centre; set-0° centres ID 2 while ID 7 holds the arm, then ID 7 while ID 2 holds it, so the joint cannot drop and the two end up in line. Joint direction is set per joint with `ROBOT_ARM_J<n>_DIRECTION` (`-1` reverses it; joint 2 is `-1` on the re-engineered arm); `ROBOT_ARM_J2_FOLLOWER_DIRECTION` stays relative to ID 2.
+
 ### Calibration page raw register access
 
 | Command | Description | Requires | Params | Response | Wrapper |

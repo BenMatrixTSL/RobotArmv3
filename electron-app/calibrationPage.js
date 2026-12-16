@@ -72,6 +72,13 @@ function calibrationSelectedJointNumber() {
     return target.isTool || target.isFollower ? null : target.jointNumber;
 }
 
+/** A joint's main servo ID, from the server's joint configs (falls back to the joint number). */
+function calibrationMainServoId(jointNumber) {
+    const configs = (robotArmClient && robotArmClient.jointConfigs) || [];
+    const joint = configs.find(j => j && j.jointNumber === jointNumber);
+    return joint && joint.servoId !== undefined ? joint.servoId : jointNumber;
+}
+
 /** The server's follower info for a joint ({servoId, present, parked, direction, offsetSteps}), or null. */
 function calibrationFollowerInfo(jointNumber) {
     const configs = (robotArmClient && robotArmClient.jointConfigs) || [];
@@ -236,13 +243,13 @@ function updateCalibrationServoOnlyPanels() {
     const nudgeNote = document.getElementById('posCorrectionPairNote');
     if (nudgeNote) {
         const follower = target.isTool ? null : calibrationFollowerInfo(target.jointNumber);
-        nudgeNote.textContent = target.isFollower
-            ? `Second motor: it is held limp while its zero is nudged (it does not move), then rejoins Joint ${target.jointNumber} ` +
-              `once it is within 1° of the main servo. Use this to line it up with the main servo.`
-            : follower
-                ? `Joint ${target.jointNumber} has a second motor (ID ${follower.servoId}): its zero is nudged by the same amount so both ` +
-                  `stay in line. It is limp while the joint moves to centre, then rejoins.`
-                : '';
+        // Joint 2 with its second motor is always calibrated as a pair -
+        // the server nudges / zeroes both, whichever motor is selected.
+        nudgeNote.textContent = follower
+            ? `Joint ${target.jointNumber} has two motors (ID ${calibrationMainServoId(target.jointNumber)} + ID ${follower.servoId}): ` +
+              `Up/Down and "Set Current Position as 0°" act on both together, whichever one is selected, so they stay in line ` +
+              `and both drive the move to centre.`
+            : '';
         nudgeNote.hidden = !nudgeNote.textContent;
     }
     if (followerSection) followerSection.hidden = !target.isFollower || !calibrationWriteModeEnabled;

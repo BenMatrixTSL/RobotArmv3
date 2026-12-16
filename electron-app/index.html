@@ -1479,7 +1479,7 @@
                     (the servo's centre, step 2048). It's written to the servo's own EEPROM (Position Correction), so it
                     stays after a power cycle. The motor's goal is moved to the new reading at the same time, so it
                     doesn't jump. It goes limp for about 0.2 s while this happens, so support the arm if the joint
-                    carries weight. For joint 2, do this for both motors with the joint in the same place.
+                    carries weight. On joint 2 this zeroes both motors together (each while the other holds the arm), whichever one is selected.
                 </p>
                 <button id="centreHereButton" class="btn btn-warning" disabled onclick="setCurrentPositionAsZero()">Set Current Position as 0&deg;</button>
             </div>
@@ -2030,7 +2030,7 @@
     <script src="stsMemoryTable.js"></script>
     <script src="endToolMemoryTable.js?v=20261109"></script>
     <!-- Calibration Page: reads and displays a servo's full EEPROM against the memory table -->
-    <script src="calibrationPage.js?v=20261216c"></script>
+    <script src="calibrationPage.js?v=20261216d"></script>
     <script src="cameraView.js?v=20260616"></script>
     <!-- Main Application: UI logic and event handlers -->
     <script src="tabIcons.js?v=20261111"></script>
