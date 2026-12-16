@@ -166,9 +166,9 @@ Joint 2 can be driven by two ST3215s, one each side. The second (the "follower",
 
 The two motors must never fight, so the follower is **parked** (made limp by setting its RAM torque limit to 0; switching its torque off is not enough, as the bus heartbeat turns torque back on for every ID) when:
 
-- at start-up or a rescan, it reads more than 1° away from ID 2. The log and the warning give the `ROBOT_ARM_J2_FOLLOWER_OFFSET_STEPS` that would line them up at the current pose;
+- at start-up or a rescan, it reads more than 10° away from ID 2 (anything up to 10° is treated as an offset and matched - see below).
 - a write to it fails or is not acknowledged;
-- it reads more than 1° away from ID 2 for 5 polls in a row while both are still;
+- it jumps more than 3° away from ID 2 for 5 polls in a row while both are still;
 - ID 2 itself is missing.
 
 Joint 2 then keeps working on ID 2 alone. `rescanServos` checks the follower again and, if it is now in line, sets its goal to where it is, restores its torque limit and puts it back to work.
@@ -185,6 +185,8 @@ Joint 2 then keeps working on ID 2 alone. `rescanServos` checks the follower aga
 | `ROBOT_ARM_J2_FOLLOWER_ID` | `7` | Bus ID of the second motor; `0` = joint 2 has one motor |
 | `ROBOT_ARM_J2_FOLLOWER_DIRECTION` | `-1` | `-1` mirrored, `1` same way round |
 | `ROBOT_ARM_J2_FOLLOWER_OFFSET_STEPS` | `0` | Steps added to the follower so both motors agree on 0° |
+
+**ID 2 is the master.** The two are bolted to one shaft, so a difference between their readings is a zero offset, and a mismatched offset makes them fight. The server therefore sets ID 7's offset in software (its EEPROM is untouched) so that it reads what ID 2 reads: at start-up, on a rescan and after a calibration action, and again whenever both are still and have read more than 0.3° apart for 5 polls (at most every 2 s). On a running re-sync ID 7 also gets ID 2's goal, so both push equally. Each change is logged as `[J2 FOLLOWER] ID 7 offset A -> B steps`, and `jointConfigs` carries the current `offsetSteps`; `ROBOT_ARM_J2_FOLLOWER_OFFSET_STEPS` is only the starting value.
 
 With no servo at ID 7 nothing changes: joint 2 runs on ID 2 as before.
 

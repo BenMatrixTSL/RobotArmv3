@@ -86,10 +86,23 @@ const JOINT_FOLLOWERS = {};
 })();
 // How far apart (deg) the two motors may read while still, and for how many
 // polls in a row, before the follower is parked.
-// 1°: the two motors share a rigid shaft, so even 1.9° apart left them
-// fighting (ID 2 at 24% load and overheating while the arm stood still).
-const FOLLOWER_MAX_MISMATCH_DEG = 1;
-const FOLLOWER_MISMATCH_POLLS   = 5;
+// ID 2 is the master. The two motors are bolted to one shaft, so any
+// difference between their readings is a zero offset (plus a little gearbox
+// twist), not a real position difference - and a mismatched offset makes them
+// fight (1.9° apart held ID 2 at 24% load and overheated it). So ID 7's
+// offset (in software; its EEPROM is untouched) is matched to ID 2:
+//  - at start-up / rescan / after calibration, if they read up to
+//    FOLLOWER_AUTO_SYNC_MAX_DEG apart. More than that is not an offset - a
+//    loose coupling or a wrong direction setting - so ID 7 is kept limp;
+//  - while running, whenever both are still and have read more than
+//    FOLLOWER_RESYNC_DEG apart for FOLLOWER_MISMATCH_POLLS polls (at most
+//    once per FOLLOWER_RESYNC_MIN_INTERVAL_MS). A sudden jump of more than
+//    FOLLOWER_MAX_MISMATCH_DEG (a slipped horn, a bad reading) parks it.
+const FOLLOWER_AUTO_SYNC_MAX_DEG      = 10;
+const FOLLOWER_RESYNC_DEG             = 0.3;
+const FOLLOWER_MAX_MISMATCH_DEG       = 3;
+const FOLLOWER_MISMATCH_POLLS         = 5;
+const FOLLOWER_RESYNC_MIN_INTERVAL_MS = 2000;
 
 // ----- ST3215 gripper end tool -----
 // An end tool built on an ST3215 servo instead of the ESP32 board (ID 64).
@@ -1326,15 +1339,14 @@ async function setupFollowers() {
             const leaderAngle   = leader.stepsToAngle(leaderSteps);
             const followerAngle = f.stepsToAngle(followerSteps);
             const diff = wrappedAngleDiff(followerAngle, leaderAngle);
-            if (Math.abs(diff) > FOLLOWER_MAX_MISMATCH_DEG) {
-                // The offset that would make them agree at this pose. A wrong
-                // direction also shows up here, so check at a second angle.
-                const suggested = cfg.offsetSteps + ((((followerSteps - f.angleToSteps(leaderAngle)) % 4096) + 6144) % 4096 - 2048);
+            if (Math.abs(diff) > FOLLOWER_AUTO_SYNC_MAX_DEG) {
                 await parkFollower(jointIndex, `it reads ${followerAngle.toFixed(1)}° while ID ${SERVO_IDS[jointIndex]} reads ${leaderAngle.toFixed(1)}° ` +
-                    `(${diff.toFixed(1)}° apart). If they are mechanically in line, set ROBOT_ARM_J2_FOLLOWER_OFFSET_STEPS=${suggested} ` +
-                    `and check again at a second angle`);
+                    `(${diff.toFixed(1)}° apart) - more than the ${FOLLOWER_AUTO_SYNC_MAX_DEG}° that can be an offset. Check the two are ` +
+                    `still coupled and turn opposite ways, then use "Set Current Position as 0°" on joint ${jointIndex + 1}`);
                 continue;
             }
+            // Master/follower: take on whatever offset makes ID 7 read what ID 2 reads.
+            syncFollowerOffset(jointIndex, followerSteps, leaderAngle, 'start-up check');
             await unparkFollower(jointIndex);
         } catch (error) {
             await parkFollower(jointIndex, `set-up failed (${formatCommandError(error)})`);
@@ -1344,6 +1356,44 @@ async function setupFollowers() {
 }
 
 /** Reads the follower after its main servo, and parks it if they drift apart. */
+/**
+ * Sets the follower's software offset so that, at this pose, it reads the
+ * main servo's angle. Returns the change in steps.
+ */
+function syncFollowerOffset(jointIndex, followerSteps, leaderAngle, why) {
+    const cfg = JOINT_FOLLOWERS[jointIndex];
+    const f   = followerServos[jointIndex];
+    const delta = ((((followerSteps - f.angleToSteps(leaderAngle)) % 4096) + 6144) % 4096) - 2048;
+    if (delta !== 0) {
+        const old = cfg.offsetSteps;
+        cfg.offsetSteps += delta;
+        f.setZeroTrimSteps(cfg.offsetSteps - jointZeroTrimSteps[jointIndex]);
+        log(`[J${jointIndex + 1} FOLLOWER] ID ${cfg.id} offset ${old} -> ${cfg.offsetSteps} steps to match ID ${SERVO_IDS[jointIndex]} (${why}, ${(delta * 360 / 4096).toFixed(2)}°)`);
+    }
+    followerStateFor(jointIndex).lastResyncAt = Date.now();
+    return delta;
+}
+
+/**
+ * Running re-sync: match the offset, then give the follower the same goal
+ * as the main servo (its goal register, not where it is), so both push
+ * equally rather than one carrying the load.
+ */
+async function resyncFollower(jointIndex, followerSteps, leaderAngle, diffDeg) {
+    const f = followerServos[jointIndex];
+    const leader = servos[jointIndex];
+    if (!f || !leader || !(followerSteps >= 0)) return;
+    try {
+        const delta = syncFollowerOffset(jointIndex, followerSteps, leaderAngle, `drifted ${diffDeg.toFixed(2)}° while still`);
+        if (delta === 0) return;
+        const goal = word2(await leader.readData(42, 2));
+        await writeGoalSteps(f, f.angleToSteps(leader.stepsToAngle(goal)));
+        rebuildJointConfigsCache();
+    } catch (error) {
+        await parkFollower(jointIndex, `re-sync with ID ${SERVO_IDS[jointIndex]} failed (${formatCommandError(error)})`);
+    }
+}
+
 async function pollFollower(jointIndex, leaderStatus) {
     const f  = followerServos[jointIndex];
     const st = followerStateFor(jointIndex);
@@ -1357,9 +1407,15 @@ async function pollFollower(jointIndex, leaderStatus) {
         // Only compare while both are still: on the move one can lag a little.
         if (!st.parked && !fs_.isMoving && !leaderStatus.isMoving) {
             const diff = Math.abs(wrappedAngleDiff(fs_.angleDegrees, leaderStatus.angleDegrees));
-            st.mismatchCount = diff > FOLLOWER_MAX_MISMATCH_DEG ? st.mismatchCount + 1 : 0;
+            st.mismatchCount = diff > FOLLOWER_RESYNC_DEG ? st.mismatchCount + 1 : 0;
             if (st.mismatchCount >= FOLLOWER_MISMATCH_POLLS) {
-                await parkFollower(jointIndex, `it is ${diff.toFixed(1)}° away from ID ${SERVO_IDS[jointIndex]} while both are still`);
+                st.mismatchCount = 0;
+                if (diff > FOLLOWER_MAX_MISMATCH_DEG) {
+                    await parkFollower(jointIndex, `it jumped to ${diff.toFixed(1)}° away from ID ${SERVO_IDS[jointIndex]} while both were still ` +
+                        `(a slipped coupling or a bad reading?). Press Rescan servos to line it up again`);
+                } else if (Date.now() - (st.lastResyncAt || 0) >= FOLLOWER_RESYNC_MIN_INTERVAL_MS) {
+                    await resyncFollower(jointIndex, fs_.position, leaderStatus.angleDegrees, diff);
+                }
             }
         }
     } catch (error) {

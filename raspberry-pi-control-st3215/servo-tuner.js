@@ -53,12 +53,16 @@ function intEnv(name, fallback) {
 const FOLLOWER_JOINT     = 2;
 const FOLLOWER_ID        = intEnv('ROBOT_ARM_J2_FOLLOWER_ID', 7);
 const FOLLOWER_DIRECTION = intEnv('ROBOT_ARM_J2_FOLLOWER_DIRECTION', -1) < 0 ? -1 : 1;
-const FOLLOWER_OFFSET    = intEnv('ROBOT_ARM_J2_FOLLOWER_OFFSET_STEPS', 0);
-const FOLLOWER_MAX_MISMATCH_STEPS = 11; // ~1°, as the server
+// Starts from the configured offset; adjusted at start-up so ID 7 reads what
+// ID 2 reads (the two are bolted to one shaft, so a difference is an offset),
+// as the server does.
+let followerOffset = intEnv('ROBOT_ARM_J2_FOLLOWER_OFFSET_STEPS', 0);
+const FOLLOWER_AUTO_SYNC_MAX_STEPS = 114; // ~10°, as the server
+const FOLLOWER_MAX_MISMATCH_STEPS = 34;   // ~3°, as the server's running limit
 
 /** ID 7's raw goal for ID 2's raw goal: mirrored round the centre, plus the offset. */
 function followerStepsFor(leaderSteps) {
-    const s = FOLLOWER_DIRECTION < 0 ? 4096 + FOLLOWER_OFFSET - leaderSteps : leaderSteps + FOLLOWER_OFFSET;
+    const s = FOLLOWER_DIRECTION < 0 ? 4096 + followerOffset - leaderSteps : leaderSteps + followerOffset;
     return Math.max(0, Math.min(4095, Math.round(s)));
 }
 /** Distance between two raw positions the short way round the 0/4095 wrap. */
@@ -552,7 +556,7 @@ async function main() {
             const lead = await controllers[FOLLOWER_JOINT].getPosition().catch(() => -1);
             const fol  = await follower.getPosition().catch(() => -1);
             const gap  = lead >= 0 && fol >= 0 ? wrappedStepDiff(fol, followerStepsFor(lead)) : null;
-            if (gap === null || Math.abs(gap) > FOLLOWER_MAX_MISMATCH_STEPS) {
+            if (gap === null || Math.abs(gap) > FOLLOWER_AUTO_SYNC_MAX_STEPS) {
                 console.log(`J2: ⚠ ID ${FOLLOWER_ID} is ${gap === null ? 'unreadable' : (Math.abs(gap) * 360 / 4096).toFixed(1) + '° out of line with ID 2'}` +
                     ` - joint 2 will NOT be moved or tuned. Line them up on the Calibration page first.`);
                 // Keep it limp so the keep-alive cannot make it hold against ID 2.
@@ -560,7 +564,8 @@ async function main() {
                 skipJoint2 = true;
                 follower = null;
             } else {
-                console.log(`J2: ID ${FOLLOWER_ID} is in line with ID 2 (${(Math.abs(gap) * 360 / 4096).toFixed(1)}°) - tuning them as a pair.`);
+                followerOffset += gap; // ID 7 now reads what ID 2 reads
+                console.log(`J2: ID ${FOLLOWER_ID} matched to ID 2 (offset ${followerOffset} steps, was ${(Math.abs(gap) * 360 / 4096).toFixed(1)}° apart) - tuning them as a pair.`);
                 // The server may have left it limp (RAM torque limit 0): give
                 // it its full strength back, holding where it is.
                 await follower.moveToPosition(fol);
